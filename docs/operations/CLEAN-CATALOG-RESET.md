@@ -1,60 +1,252 @@
 # Clean catalog reset: operating model and acceptance
 
-Status: **implemented and verified on the draft PR heads**. This document
-describes the operating model for the reset of `egawilldoit/skills` and
-`egawilldoit/ega-skills`. It does not authorize a merge, deployment, production
-write, or alias change. Both PRs remain open drafts targeting `main`.
+Status: **merged and live.** Both reset PRs are merged:
 
-Verified revisions: hub base `f76f3a674069fde70e082ff73130b71d33a63c0d`
-(`cleanup/reset-verification`); source base
-`5ec137b05995219d11ff6633263fc855bf6fbeab`
-(`cleanup/source-catalog-reset`); historical source fixture pin
-`8f264fc5fcb5691694c3653287f4d9370c5b025c` (kept, not rewritten).
+- source catalog reset — `egawilldoit/skills` PR #20;
+- platform artifact reset — `egawilldoit/ega-skills` PR #203, merge commit
+  `dc5a74a9d2086c2522875b2c1e74cd8cdcf7b908`.
+
+The zero-skill release is live on canonical production
+`https://ega-skills-mcp.vercel.app` at release digest
+`sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c`.
+
+This document records the operating model, the merged reset, the 18 November
+verifier identity incident, the parser and identity contracts that now prevent
+it, and the evidence that is still required after merge. It does not authorize a
+deployment, alias change, rollback, or production write.
 
 ## Operating model
 
 1. The **active catalog is empty** at the reset commit. Zero skills are
    published, discovered, or routed. An empty catalog is a valid state, not an
    error.
-2. **Immutable history is preserved.** Nothing is dropped: previous release
-   identities (`previous-hub-release.json`), release artifacts, Git history,
-   database tables/roles/migrations, auth, OAuth, RLS, and workspace isolation
-   all remain.
+2. **Immutable history is preserved.** Previous release identities
+   (`previous-hub-release.json`), release artifacts, Git history, database
+   tables/roles/migrations, auth, OAuth, RLS, and workspace isolation all remain.
 3. **Publication only via `main`.** A reviewed PR lands on `main`; GitHub CI
    publishes the required `ci-gate`; Vercel's native Git integration builds and
    the Deployment Check moves the canonical alias. There is no manual publisher,
    staging/promote command, approval envelope, or hand-moved alias. See
    [AUTOMATIC-RELEASE.md](AUTOMATIC-RELEASE.md).
-4. **A later skill is added the same way.** Source PR → source CI → hub rebuild
-   → reviewed hub PR → `main` → CI/Vercel → `verify-release.yml`. Discovery is
-   never granted by a catalog edit; presentation metadata is non-authoritative
-   (SPEC-004).
-5. **No second registry and no bulk re-import.** The single registry is the
+4. **No automated cross-repository publisher exists or is planned.** The
+   boundary is: source PR → source validation → platform artifact PR → reviewed
+   merge to `main` → native Vercel Git build → `ci-gate` → alias →
+   `verify-release.yml`. Nothing subscribes to a source merge and pushes an
+   artifact commit into `ega-skills`; the artifact PR is the reviewed handoff
+   between repositories.
+5. **A later skill is added the same way.** Discovery is never granted by a
+   catalog edit; presentation metadata is non-authoritative (SPEC-004).
+6. **No second registry and no bulk re-import.** The single registry is the
    artifact built from immutable source snapshots. Historical fixtures remain
    for contract tests; they are not re-imported into the active catalog.
 
-## Cross-repository sequence
+## Reset record
 
-The two repositories move in a fixed order. Do not publish the hub before the
-source commit it binds is green.
+| Step | Repository / artifact | State |
+| --- | --- | --- |
+| 1 | `egawilldoit/skills` PR #20 (base `5ec137b05995219d11ff6633263fc855bf6fbeab`) | **Merged.** Active skills removed; history, license, notices, validation scripts, and the historical fixture pin `8f264fc5fcb5691694c3653287f4d9370c5b025c` kept. The reset of source `main` must not rewrite the pin: the historical baseline stays pinned for source-manager tests. |
+| 2 | `egawilldoit/ega-skills` PR #203 | **Merged** at `dc5a74a9d2086c2522875b2c1e74cd8cdcf7b908`. Zero-skill `hub-release.json`, matching `release-package.json`, regenerated catalog, empty-state console, `previous-hub-release.json` retained. |
+| 3 | Native Vercel production publish from `main` | The production alias is assigned only after the required `ci-gate` Deployment Check succeeds (`requires: deployment-url`, `blocks: deployment-alias`, `targets: ["production"]`). |
+| 4 | Canonical release identity | Zero skills; release digest `sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c`. |
+| 5 | Hardened verifier production run | **Pending Phase 4.** See [Evidence boundaries](#evidence-boundaries). |
 
-| Step | Repository / branch | Action | Gate |
+The gate that binds the platform steps is `ci-gate`; the deployment check that
+binds the Vercel step is the production Deployment Check whose stable external
+name is also `ci-gate`. They are related but not interchangeable: GitHub CI
+publishes the commit status, and Vercel records the deployment check that gates
+the alias.
+
+## 18 November verifier incident (run #44354677718)
+
+`verify-release.yml` run #44354677718 failed with exit 3 and **did not recover**.
+The failure was in the verifier, not in GitHub CI or Vercel promotion:
+
+- The event supplied `deployment_id: null` and
+  `deployment_url: https://ega-skills-mt1ha2nue-egas-projects-4fb87621.vercel.app`.
+- `verify-live.mjs` sent the **full URL** to `GET /v13/deployments/...`. Vercel
+  answers that shape with 404; the 404 was swallowed, leaving the immutable id
+  unresolved.
+- `readCiGateState` short-circuited on the null id and synthesized a local
+  `pending` gate without ever calling `/v2/deployments/.../check-runs`.
+- The real `ci-gate` check had already concluded `succeeded` at 17:05:17Z
+  (GitHub run 44353977256, job 134979233990). The verifier started at 17:05:22Z,
+  so the gate was green while the verifier reported a pending local fiction.
+- Exit 3 means "not promoted", so the workflow correctly did **not** invoke
+  `recover-production.mjs`. Production stayed on the zero-skill release.
+
+The remedy is the contract below: resolve identity first, never synthesize gate
+state, and only recover after a genuine post-promotion live failure (exit 4).
+
+## Deployment identity contract
+
+`scripts/release/verify-live.mjs` now establishes the immutable deployment
+identity before reading the gate, alias, or digest:
+
+1. **Parse the event URL.** `new URL(...)`; `https` is required for real hosts.
+   `http` is accepted only for the explicit loopback test seam
+   (`127.0.0.1`, `localhost`, `::1`). Non-loopback hosts must match a Vercel
+   deployment hostname (`<label>.vercel.app`).
+2. **Send only a bare key.** The API receives the bare hostname or an explicit
+   `dpl_...` id — never a full origin. The reader rejects anything containing
+   `/` or `://`.
+3. **Prefer but validate an explicit id.** `EGA_VERIFY_TARGET_DEPLOYMENT_ID`
+   must match `/^dpl_[A-Za-z0-9]+$/`.
+4. **Prove the deployment.** The resolved object must return a `dpl_...` id,
+   `projectId` equal to `VERCEL_PROJECT_ID`, and — when
+   `EGA_VERIFY_SOURCE_SHA`/`config.sourceSha` is configured —
+   `meta.githubCommitSha` equal to that SHA. A missing recorded SHA when one is
+   expected is unresolved, not a pass.
+5. **Bound the retries.** Network errors, `429`, and `5xx` get three attempts
+   with a short fixed delay, then fail. `404`, other `4xx`, malformed payloads,
+   and auth failures fail immediately.
+6. **Fail closed as `identity_unresolved`.** Any failure produces
+   `failure_diagnostic: "identity_unresolved"` with a reason and exit 2. Exit 2
+   never triggers recovery.
+7. **Report the immutable id.** `summary.deployment_id` is the resolved
+   `dpl_...` id. The alias comparison uses that exact value.
+
+## `ci-gate` parser contract
+
+The live payload comes from
+`GET /v2/deployments/<dpl_id>/check-runs?teamId=...` and is wrapped as
+`{ "runs": [ ... ] }`. A sanitized real run from 18 November:
+
+```json
+{
+  "id": "ckr_2d133ff5-ebd7-4756-aa77-ed32f3a50ed7",
+  "name": "GitHub CI gate",
+  "checkId": "chk_c4931e4c-c852-4bfd-87bb-301ca72abb02",
+  "deploymentId": "dpl_2LYVeyU2FmuHzgJTUCLhxdhSr2BX",
+  "projectId": "prj_64LVYA9KOYL9sA2ONRNBzJmt9WAG",
+  "source": { "kind": "git-provider", "provider": "github", "externalCheckName": "ci-gate" },
+  "requires": "deployment-url",
+  "blocks": "deployment-alias",
+  "targets": ["production"],
+  "status": "completed",
+  "conclusion": "succeeded",
+  "externalId": "134979233990",
+  "externalUrl": "https://github.com/egawilldoit/ega-skills/actions/runs/44353977256/job/134979233990",
+  "timeout": 300,
+  "createdAt": 1795021304530,
+  "updatedAt": 1795021517582,
+  "completedAt": 1795021517582
+}
+```
+
+The parser contract is:
+
+- **Stable identity:** match only runs whose
+  `source.externalCheckName === "ci-gate"`. The display name
+  (`"GitHub CI gate"`) is presentation and must not satisfy the gate, and an
+  unrelated green check must not either.
+- **Pass:** only `status === "completed"` with `conclusion === "succeeded"`.
+  `"success"` is accepted solely as the documented legacy/mock equivalent (the
+  live platform was observed only with `"succeeded"`).
+- **Pending:** `queued`, `in_progress`, `neutral`, or no conclusion yet,
+  including a completed run with no conclusion.
+- **Fail:** `failed`, `failure`, `timeout`, `timed_out`, `canceled`, `cancelled`,
+  `skipped`, an unexpected non-terminal conclusion, a missing required check, a
+  malformed payload, or a check-runs API error.
+- **Provider link:** `externalUrl`; fall back to `url` or `details_url` for
+  older/mock payloads. The live payload has **no** `url` field.
+- **Never synthesize:** a missing or unresolved deployment id is
+  `identity_unresolved`; an API error is a hard gate failure, not pending.
+
+## Verifier exit contract
+
+| Diagnostic | Exit | Meaning | Recovery |
 | --- | --- | --- | --- |
-| 1 | `egawilldoit/skills` @ `cleanup/source-catalog-reset` (base `5ec137b05995219d11ff6633263fc855bf6fbeab`) | Remove active skills; keep history, license, notices, and validation scripts. Empty `skills/` with `.gitkeep`, empty `sources` in `upstream-sources.json`. | Source `catalog-validation.yml`: `validate-head` + `validate-merge` + `validate-main` Python gates (`validate_catalog.py` accepts zero skills with empty provenance). |
-| 2 | `egawilldoit/skills` | Merge/reset source `main` only after both source check names are green. Record the source commit SHA. | Source CI on the exact pushed SHA. |
-| 3 | `egawilldoit/ega-skills` @ `cleanup/hub-catalog-reset` + runtime branch | Rebuild the artifact from that exact source snapshot: zero-skill `hub-release.json`, matching `release-package.json`, regenerated `docs/generated/SKILL-CATALOG.md`, empty-state web console. Keep `previous-hub-release.json`. | `pnpm build`, `pnpm catalog:check`, `node scripts/hosted/validate-artifact.mjs packages/mcp/artifact`. |
-| 4 | `egawilldoit/ega-skills` @ this verification branch | Land clean-catalog regression coverage, cross-repo checks, and this documentation. | `node --test tests/ci/...`, `pnpm specs:check`, `git diff --check`, `pnpm release:verify`. |
-| 5 | `egawilldoit/ega-skills` | Lead opens the two draft PRs; integration review confirms all five branches agree on the source SHA and the empty-catalog contract. | Real GitHub Actions on the final candidate, not a local simulation. |
-| 6 | `main` | Merge the reviewed PR. Vercel builds `main`; `ci-gate` must succeed before the alias moves. | `ci-gate` + Vercel Deployment Check on the same commit. |
-| 7 | production | `verify-release.yml` runs on the production `deployment_status` event, confirms the deployed SHA is contained in `main`, verifies identity/alias/gate, then (on exit 4) recovers the previous healthy deployment. | `scripts/release/verify-live.mjs`; `scripts/release/recover-production.mjs`. |
+| `identity_unresolved` | 2 | No immutable deployment identity could be proven | Never |
+| `gate_pending` | 3 | Required `ci-gate` was never positively confirmed | Never |
+| `gate_failed` | 3 | Required `ci-gate` failed, is missing, or is malformed | Never |
+| `alias_mismatch` | 3 | Alias did not move to the resolved deployment | Never |
+| `digest_mismatch` | 4 | Canonical deployment is promoted but not healthy on the expected digest | Yes, workflow recovery |
 
-The source-manager pinned fixture in
-[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) stays at
-`8f264fc5fcb5691694c3653287f4d9370c5b025c`. That is deliberate: source-manager
-tests assert a historical baseline inventory and run the Python unit suite
-against that baseline. The reset of source `main` must not rewrite the pin.
-Proposed-tree validation uses copies of that fixture with plans applied, so the
-historical baseline remains available while the active catalog is empty.
+Green requires all of: a resolved `dpl_...` id, alias target equal to that exact
+id, `/healthz` = 200, `/readyz` = 200 with the expected release digest, and
+`ci-gate` success. A null or malformed id returns `identity_unresolved`
+immediately without polling.
+
+`verify-release.yml` invokes `scripts/release/recover-production.mjs` only on
+exit 4 and only when the summary supplies a deployment id. Identity, gate, and
+alias failures therefore cannot trigger a rollback.
+
+## Historical acceptance matrix (pre-merge)
+
+Evidence labels: **local** (VM run), **hosted** (GitHub Actions on the then
+current PR head), **mocked HTTP** (isolated origin/Vercel test servers),
+**historical** (collected before the reset merge), **not production**.
+
+| ID | Scenario | Verification | Historical result |
+| --- | --- | --- | --- |
+| A1 | Valid empty catalog accepted | `tests/ci/clean-catalog-regression.test.mjs` | **PASS** — local + hosted |
+| A2 | Invalid manifests still fail | Same file plus `tests/release/clean-release-lifecycle.test.mjs` | **PASS** — local + hosted |
+| A3 | Stale generated catalog fails CI | Same file: `catalog:check` on stale/missing/current temp outputs | **PASS** — local + hosted |
+| A4 | Empty release builds and validates | `tests/release/clean-release-lifecycle.test.mjs` | **PASS** — local + hosted |
+| A5 | Empty discovers nothing | Release-scoped FTS search on empty artifact returns `[]` | **PASS** — local + hosted |
+| A6 | Add → publish → discover | One skill added to a temp hub, new digest, FTS finds it | **PASS** — local + hosted |
+| A7 | Post-promotion verification of empty release | `tests/release/verify-live.test.mjs` V1–V6, V12 | **PASS** — local, mocked HTTP |
+| A8 | Rollback identity preserved | `previous-hub-release.json` present, valid, distinct; package digest bound | **PASS** — local + hosted |
+| A9 | Security gates remain active | `tests/ci/classify-changes.test.mjs`, `tests/release/ci-release-path.test.mjs`, hosted RLS/PostgreSQL jobs | **PASS** — local + hosted |
+| A10 | Docs match behavior | This document, `REGENERATE.md`, artifact README | **PASS** — historical revision |
+| A11 | First skill from an empty source catalog | Planner, source validator, and lifecycle tests | **PASS** — local |
+| A12 | Zero → one → two → one → zero | `tests/integration/catalog-reset-lifecycle.test.mjs` with the source reset checkout | **PASS** — local, not hosted |
+| A13 | Populated and non-TStack live verification | `verify-live.test.mjs` V7–V11 | **PASS** — local, mocked HTTP |
+| A14 | Deployment-URL identity and strict gate | `verify-live.test.mjs`: real payload fixture, `identity_unresolved`, false-green regressions | **PASS** — local, mocked HTTP; production run pending |
+
+Pre-merge hosted milestones: platform head `e2959a77` passed all selected checks
+including `ci-gate` in run `44335560709`; source head `40cbece` passed
+`validate-head` and `validate-merge` in run `44330540715`. Later repair commits
+were rechecked on the same PRs. The cross-repository lifecycle test is local
+evidence only; platform CI does not provide a source checkout and does not run
+it. These results are historical code evidence, not acceptance of the merged
+production release.
+
+## Skill lifecycle after the reset
+
+1. **Zero-skill release verification.** `verify-live.mjs` proves the immutable
+   deployment id, the exact alias target, `/healthz` and `/readyz` on the
+   expected digest, and `ci-gate` success before the catalog checks. With
+   `snapshot_rows=0` it verifies the four authenticated MCP tools, requires
+   `search` to return exactly `[]` bound to the expected release digest, performs
+   zero inspect and zero L2 content reads, and reports `skill_count=0`,
+   `inspected=0`, `search_result_count=0` with `ok: true`. Populated releases
+   keep full inspect/L2 coverage; a release with no `t3dotgg/*` skills probes the
+   first pinned manifest skill and requires it in search.
+2. **First skill.** The source catalog is empty by design. In the console, Add
+   skill remains available; with no neighbors the UI explains that no competing
+   skills exist and sends the explicit `null` sentinel for `negative_expected`
+   and `collision_expected`. The planner inserts metadata and provenance into
+   the canonical empty generator tables (`= {}` / `= []`), writes SKILL.md,
+   ega.yaml and agents/openai.yaml, and records a real trigger case. Source CI
+   validates the case: the negative and collision examples must be meaningful
+   and must not describe the target itself.
+3. **Routing expectations before competitors exist.** `null` means "no competing
+   skill exists", not "validation skipped". A named neighbor must be an existing
+   pinned source skill. `null` stays valid after a second skill is added.
+4. **Second skill.** The console restores neighbor selectors (with an explicit
+   "No competing skill" option). The planner requires named neighbors to exist
+   and rejects unknown or malformed values.
+5. **Removing the last skill.** Removal reconciles referencing trigger cases,
+   deletes the skill directory, removes the exact generator entries and returns
+   both tables to their canonical typed empty forms. Source CI must pass again.
+6. **Regenerate and validate a release.** Follow
+   [`reset-inputs/REGENERATE.md`](../../packages/mcp/artifact/reset-inputs/REGENERATE.md):
+   use `hub release preview --policy` and `hub release export`, then run
+   `pnpm generate:catalog`, `pnpm catalog:check`, `pnpm release:verify`, and
+   `node scripts/hosted/validate-artifact.mjs packages/mcp/artifact`. Never
+   hand-edit immutable artifacts.
+7. **Review vs automatic release.** Changes live in reviewed PRs. Only a merge
+   to `main` triggers the native Vercel production build; `ci-gate` must succeed
+   before the canonical alias moves, and `verify-release.yml` verifies and can
+   invoke the existing recovery flow. Vercel previews are not production
+   acceptance.
+8. **Historical recovery.** The 126-skill release, the 117-skill predecessor,
+   the 858 superseded blobs and the pinned discovery report remain in Git at
+   base `f76f3a674069fde70e082ff73130b71d33a63c0d`. Historical contract tests
+   read that immutable fixture from Git
+   (`tests/fixtures/historical-artifact.mjs`); if the commit is missing the
+   helper fails with an actionable fetch instruction rather than skipping.
 
 ## CI gates that must stay active
 
@@ -69,92 +261,42 @@ historical baseline remains available while the active catalog is empty.
 - `scripts/ci/test-ownership.json` fails closed on discovered-test drift; new
   tests must be registered there.
 
-## E2E acceptance matrix — final integration head
-
-Evidence labels: **local** (VM run), **hosted** (GitHub Actions PR #203),
-**mocked HTTP** (isolated origin/Vercel test servers), **not production**.
-
-| ID | Scenario | Verification | Result / evidence |
-| --- | --- | --- | --- |
-| A1 | Valid empty catalog accepted | `tests/ci/clean-catalog-regression.test.mjs` empty presentation against an empty release | **PASS** — local + hosted |
-| A2 | Invalid manifests still fail | Same file plus `tests/release/clean-release-lifecycle.test.mjs` | **PASS** — local + hosted |
-| A3 | Stale generated catalog fails CI | Same file: `catalog:check` on stale/missing/current temp outputs | **PASS** — local + hosted |
-| A4 | Empty release builds and validates | `tests/release/clean-release-lifecycle.test.mjs`: empty hub → `validate-artifact` → `skills=0` | **PASS** — local + hosted |
-| A5 | Empty discovers nothing | Release-scoped FTS search on empty artifact returns `[]` | **PASS** — local + hosted |
-| A6 | Add → publish → discover | Same file: one skill added to a temp hub, new digest, FTS finds it | **PASS** — local + hosted |
-| A7 | Post-promotion verification of empty release | `tests/release/verify-live.test.mjs` V1–V6 and V12: `verifyCatalog()` and full CLI entrypoint | **PASS** — local, mocked HTTP |
-| A8 | Rollback identity preserved | Committed `previous-hub-release.json` present, valid, distinct; package digest bound | **PASS** — local + hosted |
-| A9 | Security gates remain active | `tests/ci/classify-changes.test.mjs`, `tests/release/ci-release-path.test.mjs`, `tests/release/verify-live.test.mjs`; hosted RLS and PostgreSQL isolation jobs | **PASS** — local + hosted |
-| A10 | Docs match behavior | This document, `REGENERATE.md`, artifact README | **PASS** — current revision |
-| A11 | First skill from an empty source catalog | `tests/web/source-manager/planner.test.mjs`, source `tests/test_trigger_audit.py`, `tests/integration/catalog-reset-lifecycle.test.mjs` | **PASS** — local |
-| A12 | Zero → one → two → one → zero | `tests/integration/catalog-reset-lifecycle.test.mjs` with `EGA_RESET_SOURCE_ROOT` pointing at source PR #20 | **PASS** — local |
-| A13 | Populated and non-TStack live verification | `verify-live.test.mjs` V7–V11 (mocked HTTP) | **PASS** — local, mocked HTTP |
-
-Hosted evidence is the `pull_request` CI run attached to each draft PR's
-current head; the PR checks page is authoritative for the exact submitted
-revision. Verified milestones: platform head `e2959a77` passed all selected
-checks including `ci-gate` in run `44335560709`, and source head `40cbece`
-passed `validate-head` and `validate-merge` in run `44330540715`. Later repair
-commits are rechecked on the same PRs before review. The cross-repository
-zero → one → two → one → zero lifecycle test is local evidence only; platform
-CI does not provide a source checkout and does not run it.
-
-## Operating model
-
-1. **Zero-skill release verification.** `verify-live.mjs` confirms alias,
-   deployment id, readiness digest and `ci-gate` first. With `snapshot_rows=0`
-   it verifies the four authenticated MCP tools, requires `search` to return
-   exactly `[]` bound to the expected release digest, performs zero inspect and
-   zero L2 content reads, and reports `skill_count=0`, `inspected=0`,
-   `search_result_count=0` with `ok: true`. Unexpected results, missing tools,
-   auth failure or digest drift still fail closed with the original exit codes
-   and recovery contract. Populated releases keep full inspect/L2 coverage; a
-   release with no `t3dotgg/*` skills probes the first pinned manifest skill
-   and requires that skill to appear in search.
-2. **First skill.** The source catalog is empty by design. In the console, Add
-   skill remains available; with no neighbors the UI explains that no competing
-   skills exist and sends the explicit `null` sentinel for `negative_expected`
-   and `collision_expected`. The planner inserts metadata and provenance into
-   the canonical empty generator tables (`= {}` / `= []`), writes SKILL.md,
-   ega.yaml and agents/openai.yaml, and records a real trigger case. Source CI
-   validates the case: the negative and collision examples must be meaningful
-   and must not describe the target itself.
-3. **Routing expectations before competitors exist.** `null` means "no
-   competing skill exists", not "validation skipped". A named neighbor must be
-   an existing pinned source skill. `null` stays valid after a second skill is
-   added, so the first case never has to be rewritten.
-4. **Second skill.** The console restores neighbor selectors (with an explicit
-   "No competing skill" option). The planner requires named neighbors to exist
-   and rejects unknown or malformed values.
-5. **Removing the last skill.** Removal reconciles referencing trigger cases,
-   deletes the skill directory, removes the exact generator entries and returns
-   both tables to their canonical typed empty forms. Source CI must pass again.
-6. **Regenerate and validate a release.** Follow
-   [`reset-inputs/REGENERATE.md`](../../packages/mcp/artifact/reset-inputs/REGENERATE.md):
-   use `hub release preview --policy` and `hub release export`, then run
-   `pnpm generate:catalog`, `pnpm catalog:check`, `pnpm release:verify`, and
-   `node scripts/hosted/validate-artifact.mjs packages/mcp/artifact`. Never
-   hand-edit immutable artifacts.
-7. **Review vs automatic release.** These changes live in draft PRs and need
-   independent review. Only a merge to `main` triggers the native Vercel
-   production build; `ci-gate` must succeed before the canonical alias moves,
-   and `verify-release.yml` verifies and can invoke the existing recovery flow.
-   Vercel previews are not production acceptance.
-8. **Historical recovery.** The 126-skill release, the 117-skill predecessor,
-   the 858 superseded blobs and the pinned discovery report remain in Git at
-   base `f76f3a6…`. Historical contract tests read that immutable fixture from
-   Git (`tests/fixtures/historical-artifact.mjs`); if the commit is missing the
-   helper fails with an actionable fetch instruction rather than skipping.
-
 ## Evidence boundaries
 
-- Implemented and tested locally: verifier, planner, source validators, zero→
-  one→two→one→zero lifecycle, artifact regeneration.
-- Tested in hosted CI: full platform required checks, source validate-head and
-  validate-merge.
-- Tested with mocked HTTP only: live verifier success/failure paths; no real
-  promotion, alias move or production database was contacted.
-- Not tested in production: by design. No deploy or publication was performed.
+**Established facts**
+
+- Source reset PR #20 and platform reset PR #203 are merged; `main` is
+  `dc5a74a9d2086c2522875b2c1e74cd8cdcf7b908` after the platform merge.
+- The zero-skill release is live on canonical production at digest
+  `sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c`.
+- The 18 November verifier run failed on deployment-URL identity resolution and
+  locally synthesized gate state, not on GitHub `ci-gate` or Vercel promotion.
+
+**Historical local/hosted/mocked evidence**
+
+- The pre-merge acceptance matrix above, including hosted PR CI and mocked-HTTP
+  verifier coverage. This evidence remains valid for the code and heads it
+  exercised, but it is not production acceptance.
+
+**Newly required production evidence (Phase 4)**
+
+- Run `verify-release.yml` against the merged `main` release with the hardened
+  verifier. Exit 0 must show the resolved `dpl_...` id, `canonical_alias_target`
+  equal to that id, the zero-skill digest
+  `sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c`,
+  and a `ci-gate` link on `externalUrl`.
+- Confirm in the run summary that `failure_diagnostic` is `null` on success and
+  that no recovery step ran.
+- Hosted CI for the Phase 2 verifier change is not asserted here; the PR checks
+  page is authoritative for the exact submitted revision.
+
+**Not yet demonstrated**
+
+- Destructive recovery remains undemonstrated on a disposable live Vercel
+  project. Focused tests do not substitute for live platform evidence, and the
+  canonical service must not be broken to close this gap.
+- The 18 November failure mode is reproduced in tests only; the live fix is
+  proven by the Phase 4 run above, not by this document.
 
 ## References
 
@@ -163,5 +305,7 @@ CI does not provide a source checkout and does not run it.
 - [source-skill-manager.md](source-skill-manager.md) — source proposal validation boundary.
 - [ci-optimization.md](ci-optimization.md) — CI selection, ownership, rollback.
 - [`docs/specs/`](../../docs/specs/) — frozen behavioral contracts.
-- Regression tests: [`tests/ci/clean-catalog-regression.test.mjs`](../../tests/ci/clean-catalog-regression.test.mjs),
+- Verifier: [`scripts/release/verify-live.mjs`](../../scripts/release/verify-live.mjs).
+- Regression tests: [`tests/release/verify-live.test.mjs`](../../tests/release/verify-live.test.mjs),
+  [`tests/ci/clean-catalog-regression.test.mjs`](../../tests/ci/clean-catalog-regression.test.mjs),
   [`tests/release/clean-release-lifecycle.test.mjs`](../../tests/release/clean-release-lifecycle.test.mjs).

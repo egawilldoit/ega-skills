@@ -9,7 +9,7 @@
  *
  * Environment (all optional unless noted):
  *   EGA_VERIFY_ORIGIN               canonical origin (default https://ega-skills-mcp.vercel.app)
- *   EGA_VERIFY_DEPLOYMENT_URL       deployment-specific origin from the deployment event
+ *   EGA_VERIFY_DEPLOYMENT_URL       deployment-specific URL from the deployment event
  *   EGA_VERIFY_TARGET_DEPLOYMENT_ID expected Vercel deployment id (dpl_...)
  *   EGA_VERIFY_EXPECTED_MANIFEST    default packages/mcp/artifact/hub-release.json
  *   EGA_VERIFY_EXPECTED_PACKAGE     default packages/mcp/artifact/release-package.json
@@ -18,18 +18,35 @@
  *   EGA_VERIFY_BYPASS               optional Vercel protection-bypass header value
  *   EGA_VERIFY_TIMEOUT_MS           overall promotion wait (default 900000)
  *   EGA_VERIFY_POLL_MS              polling interval (default 10000)
- *   EGA_VERIFY_SOURCE_SHA           optional source commit for the summary
+ *   EGA_VERIFY_SOURCE_SHA           expected source commit; when set it must match
+ *                                   deployment.meta.githubCommitSha
  *   VERCEL_TOKEN                    required Vercel API token
  *   VERCEL_TEAM_ID                  optional Vercel team id
  *   VERCEL_PROJECT_ID               required Vercel project id
  *   VERCEL_CANONICAL_ALIAS          required canonical production alias
  *   VERCEL_API_BASE                 default https://api.vercel.com (test seam)
  *
+ * Identity resolution: the deployment URL from a GitHub deployment_status event
+ * is an origin, not a deployment id. It is parsed once, its host must be an
+ * https <label>.vercel.app deployment hostname (http loopback hosts are the
+ * explicit local-test seam), and only the bare hostname or a dpl_... id is sent
+ * to GET /v13/deployments. The returned deployment must be a dpl_... id in the
+ * configured project whose meta.githubCommitSha matches the expected source
+ * when one is configured. A failure is reported as `failure_diagnostic:
+ * "identity_unresolved"` with exit 2, which never triggers recovery.
+ *
  * Exit codes:
  *   0 verified
- *   2 configuration or authentication failure
+ *   2 configuration, authentication, or deployment-identity failure (no recovery)
  *   3 not promoted / CI check failed or still pending at the bounded deadline
  *   4 live verification failed after promotion (recovery required)
+ *
+ * Failure diagnostics in the JSON summary:
+ *   identity_unresolved  exit 2  no immutable deployment identity could be proven
+ *   gate_pending         exit 3  the required ci-gate check was never confirmed
+ *   gate_failed          exit 3  the required ci-gate check failed or is missing
+ *   alias_mismatch       exit 3  the canonical alias never moved to the deployment
+ *   digest_mismatch      exit 4  the canonical deployment is live but not healthy
  *
  * Never prints the bearer token or the protection-bypass value.
  */
@@ -55,7 +72,28 @@ const DEFAULT_TIMEOUT_MS = 900_000;
 const DEFAULT_POLL_MS = 10_000;
 const REQUIRED_TOOLS = ["get_content", "inspect", "resolve", "search"];
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const FAILED_CHECK_STATES = new Set(["failed", "failure", "canceled", "cancelled", "skipped"]);
+const DEPLOYMENT_ID_RE = /^dpl_[A-Za-z0-9]+$/;
+// Vercel deployment hostnames are one DNS label below vercel.app, for example
+// ega-skills-mt1ha2nue-egas-projects-4fb87621.vercel.app.
+const VERCEL_DEPLOYMENT_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.vercel\.app$/;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const IDENTITY_LOOKUP_ATTEMPTS = 3;
+const IDENTITY_RETRY_DELAY_MS = 200;
+// A run passes only on this positive confirmation. "success" is the legacy
+// spelling still used by mocks; the live platform reports "succeeded".
+const PASS_CONCLUSIONS = new Set(["succeeded", "success"]);
+const FAIL_CONCLUSIONS = new Set([
+  "failed",
+  "failure",
+  "timed_out",
+  "timeout",
+  "canceled",
+  "cancelled",
+  "skipped",
+  "action_required",
+  "startup_failure",
+]);
+const PENDING_STATUSES = new Set(["queued", "in_progress", "pending", "requested", "waiting"]);
 
 export class ConfigError extends Error {
   constructor(message) {
@@ -106,9 +144,9 @@ function normalizeOrigin(value, name) {
   }
 }
 
-function normalizeOptionalOrigin(value) {
+function normalizeOptionalUrl(value) {
   if (typeof value !== "string" || value.trim() === "") return null;
-  return normalizeOrigin(value, "EGA_VERIFY_DEPLOYMENT_URL");
+  return value.trim();
 }
 
 /** Read the expected catalog from the files bound by the checked-out commit. */
@@ -169,7 +207,12 @@ export function readConfig(env = process.env, cwd = process.cwd()) {
   }
   return {
     origin: normalizeOrigin(env.EGA_VERIFY_ORIGIN ?? DEFAULT_ORIGIN, "EGA_VERIFY_ORIGIN"),
-    deploymentUrl: normalizeOptionalOrigin(env.EGA_VERIFY_DEPLOYMENT_URL),
+    // Kept as the raw event URL. Identity resolution parses it and decides
+    // whether the protocol and host are permitted, so a rejected URL is
+    // reported as identity_unresolved instead of an anonymous config error.
+    deploymentUrl: normalizeOptionalUrl(env.EGA_VERIFY_DEPLOYMENT_URL),
+    // Validated in resolveDeploymentIdentity so the summary can carry the
+    // machine-readable diagnostic.
     targetDeploymentId: env.EGA_VERIFY_TARGET_DEPLOYMENT_ID?.trim() || null,
     manifestPath: resolve(cwd, env.EGA_VERIFY_EXPECTED_MANIFEST ?? DEFAULT_MANIFEST),
     packagePath: resolve(cwd, env.EGA_VERIFY_EXPECTED_PACKAGE ?? DEFAULT_PACKAGE),
@@ -395,55 +438,281 @@ export function createVercelClient({ token, teamId, baseUrl, fetchImpl = fetch, 
       const deploymentId = body?.deploymentId ?? body?.deployment?.id ?? body?.uid ?? null;
       return { deploymentId: typeof deploymentId === "string" ? deploymentId : null, body };
     },
-    readDeployment: (deploymentId) => request(`/v13/deployments/${encodeURIComponent(deploymentId)}`),
+    readDeployment: (deploymentId) => {
+      // Only an immutable id or a bare deployment hostname may reach the API.
+      // A full origin here was the root cause of the 18 Nov identity miss.
+      if (
+        typeof deploymentId !== "string" ||
+        deploymentId.trim() === "" ||
+        deploymentId.includes("/") ||
+        deploymentId.includes("://")
+      ) {
+        throw new ConfigError("readDeployment requires a bare deployment id or hostname");
+      }
+      return request(`/v13/deployments/${encodeURIComponent(deploymentId)}`);
+    },
     // The live platform returns `{ runs: [...] }`; `checks` is accepted only
     // as a local-test fallback.
     readDeploymentChecks: (deploymentId) => request(`/v2/deployments/${encodeURIComponent(deploymentId)}/check-runs`),
   };
 }
 
+function identityFailure(reason, extra = {}) {
+  return { ok: false, diagnostic: "identity_unresolved", reason, ...extra };
+}
+
 /**
- * A failed/canceled/skipped deployment check for the configured GitHub check.
+ * Parse a deployment URL from a deployment event.
  *
- * Vercel names the check run after the project check ("GitHub CI gate") and
- * carries the reusable external name in `source.externalCheckName`. Matching
- * only the external name is what keeps this correct on the real platform.
+ * https is required for real Vercel hosts; http is allowed only for loopback
+ * so local mock servers keep working. The returned `hostname` is what the
+ * Vercel API accepts, never the full origin.
+ */
+export function parseDeploymentUrl(value) {
+  if (typeof value !== "string" || value.trim() === "") {
+    return { ok: false, reason: "deployment URL is empty" };
+  }
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return { ok: false, reason: `deployment URL ${JSON.stringify(value)} is not a valid URL` };
+  }
+  const hostname = url.hostname.toLowerCase();
+  const loopback = LOOPBACK_HOSTS.has(hostname);
+  if (loopback) {
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return { ok: false, reason: `loopback deployment URL must use http or https (got ${url.protocol})` };
+    }
+  } else {
+    if (url.protocol !== "https:") {
+      return { ok: false, reason: `deployment URL must use https (got ${url.protocol})` };
+    }
+    if (!VERCEL_DEPLOYMENT_HOST_RE.test(hostname)) {
+      return { ok: false, reason: `deployment host ${hostname} is not a permitted Vercel deployment hostname` };
+    }
+  }
+  return { ok: true, hostname, origin: url.origin };
+}
+
+/**
+ * Resolve the immutable Vercel deployment identity before any gate, alias or
+ * digest read. An explicit dpl_... id is preferred but still validated against
+ * the configured project and (when supplied) the expected source commit.
+ *
+ * Transient network errors, 429 and 5xx are retried a small fixed number of
+ * times; everything else fails immediately. The result is always either
+ * `{ ok: true, deploymentId, deployment, lookup, probeOrigin }` or
+ * `{ ok: false, diagnostic: "identity_unresolved", reason }`.
+ */
+export async function resolveDeploymentIdentity({
+  deploymentUrl = null,
+  targetDeploymentId = null,
+  readDeployment,
+  expectedProjectId = null,
+  expectedSha = null,
+  attempts = IDENTITY_LOOKUP_ATTEMPTS,
+  retryDelayMs = IDENTITY_RETRY_DELAY_MS,
+  sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
+} = {}) {
+  if (typeof readDeployment !== "function") {
+    throw new ConfigError("resolveDeploymentIdentity requires a readDeployment function");
+  }
+  const parsedUrl = typeof deploymentUrl === "string" && deploymentUrl.trim() !== "" ? parseDeploymentUrl(deploymentUrl) : null;
+  if (parsedUrl && !parsedUrl.ok) return identityFailure(parsedUrl.reason);
+
+  let lookup;
+  let probeOrigin = null;
+  if (typeof targetDeploymentId === "string" && targetDeploymentId.trim() !== "") {
+    const explicit = targetDeploymentId.trim();
+    if (!DEPLOYMENT_ID_RE.test(explicit)) {
+      return identityFailure(`EGA_VERIFY_TARGET_DEPLOYMENT_ID ${JSON.stringify(explicit)} is not a dpl_... deployment id`);
+    }
+    lookup = explicit;
+    probeOrigin = parsedUrl?.origin ?? null;
+  } else if (parsedUrl) {
+    lookup = parsedUrl.hostname;
+    probeOrigin = parsedUrl.origin;
+  } else {
+    return identityFailure("no deployment id or deployment URL was provided; the immutable deployment identity cannot be established");
+  }
+
+  const maxAttempts = Number.isSafeInteger(attempts) && attempts > 0 ? attempts : IDENTITY_LOOKUP_ATTEMPTS;
+  let deployment;
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      deployment = await readDeployment(lookup);
+      lastError = null;
+      break;
+    } catch (error) {
+      lastError = error;
+      const status = error?.status;
+      const transient = !(error instanceof ConfigError) && (status === undefined || status === 429 || status >= 500);
+      if (!transient || attempt >= maxAttempts) break;
+      await sleep(retryDelayMs);
+    }
+  }
+  if (lastError) {
+    if (lastError instanceof AuthError) {
+      return identityFailure(`deployment identity lookup could not authenticate: ${lastError.message}`, { lookup });
+    }
+    const message = lastError instanceof Error ? lastError.message : String(lastError);
+    return identityFailure(`deployment identity lookup for ${JSON.stringify(lookup)} failed: ${message}`, { lookup, attempts: maxAttempts });
+  }
+  if (deployment === null || typeof deployment !== "object" || Array.isArray(deployment)) {
+    return identityFailure(`deployment identity lookup for ${JSON.stringify(lookup)} returned a malformed payload`, { lookup });
+  }
+  const id = deployment.id;
+  if (typeof id !== "string" || !DEPLOYMENT_ID_RE.test(id)) {
+    return identityFailure(
+      `deployment identity lookup for ${JSON.stringify(lookup)} returned id ${JSON.stringify(id)}; a dpl_... id is required`,
+      { lookup },
+    );
+  }
+  if (expectedProjectId && deployment.projectId !== expectedProjectId) {
+    return identityFailure(
+      `deployment ${id} belongs to project ${JSON.stringify(deployment.projectId)}; expected ${expectedProjectId}`,
+      { lookup },
+    );
+  }
+  const deploymentSha = typeof deployment.meta?.githubCommitSha === "string"
+    ? deployment.meta.githubCommitSha.trim().toLowerCase()
+    : null;
+  if (typeof expectedSha === "string" && expectedSha.trim() !== "") {
+    const expected = expectedSha.trim().toLowerCase();
+    if (!deploymentSha) {
+      return identityFailure(`deployment ${id} does not record meta.githubCommitSha; cannot prove source ${expected}`, { lookup });
+    }
+    if (deploymentSha !== expected) {
+      return identityFailure(`deployment ${id} is source ${deploymentSha}; expected ${expected}`, { lookup });
+    }
+  }
+  return { ok: true, deploymentId: id, deployment, lookup, probeOrigin, deploymentSha };
+}
+
+function checkRunLink(run) {
+  for (const value of [run?.externalUrl, run?.url, run?.details_url]) {
+    if (typeof value === "string" && value !== "") return value;
+  }
+  return null;
+}
+
+/**
+ * Classify the Vercel deployment check runs for the configured GitHub check.
+ *
+ * The stable identity is `source.externalCheckName` ("ci-gate"). The display
+ * name ("GitHub CI gate") is presentation only and must never satisfy the
+ * gate. `url` is not present in the live payload; the provider link is
+ * `externalUrl`. Only status=completed with conclusion=succeeded passes;
+ * "success" is accepted as the documented legacy/mock equivalent.
+ *
+ * States: "success" | "pending" | "failed". A failed/non-list result carries a
+ * machine-readable `code` (check_failed, missing_required_check,
+ * malformed_payload, unexpected_conclusion, api_error, identity_unresolved).
  */
 export function ciGateState(checks, externalCheckName = "ci-gate") {
-  if (!Array.isArray(checks)) return { name: externalCheckName, state: "pending", url: null };
-  const runs = checks.filter((entry) =>
-    entry?.source?.externalCheckName === externalCheckName ||
-    entry?.name === externalCheckName ||
-    entry?.name === "GitHub CI gate");
-  if (runs.length === 0) return { name: externalCheckName, state: "pending", url: null };
-  let pending = false;
-  for (const check of runs) {
-    const state = String(check.conclusion ?? check.status ?? "").toLowerCase();
-    const url = check.url ?? check.details_url ?? check.externalUrl ?? null;
-    if (FAILED_CHECK_STATES.has(state)) return { name: externalCheckName, state: "failed", detail: state, url };
-    if (state !== "success" && state !== "neutral") pending = true;
+  if (!Array.isArray(checks)) {
+    return {
+      name: externalCheckName,
+      state: "failed",
+      code: "malformed_payload",
+      detail: "check-runs response is not a list",
+      url: null,
+    };
   }
-  return { name: externalCheckName, state: pending ? "pending" : "success", url: runs[0]?.url ?? null };
+  const runs = checks.filter(
+    (entry) => entry !== null && typeof entry === "object" && entry?.source?.externalCheckName === externalCheckName,
+  );
+  if (runs.length === 0) {
+    return {
+      name: externalCheckName,
+      state: "failed",
+      code: "missing_required_check",
+      detail: `no check run declares source.externalCheckName=${externalCheckName}`,
+      url: null,
+    };
+  }
+  let pending = null;
+  for (const run of runs) {
+    const status = String(run.status ?? "").toLowerCase();
+    const conclusion = String(run.conclusion ?? "").toLowerCase();
+    const url = checkRunLink(run);
+    const runId = typeof run.id === "string" ? run.id : null;
+    if (FAIL_CONCLUSIONS.has(conclusion)) {
+      return { name: externalCheckName, state: "failed", code: "check_failed", detail: conclusion, url, run_id: runId };
+    }
+    if (status === "completed" && PASS_CONCLUSIONS.has(conclusion)) continue;
+    if (status === "completed" && conclusion !== "" && conclusion !== "neutral") {
+      return { name: externalCheckName, state: "failed", code: "unexpected_conclusion", detail: conclusion, url, run_id: runId };
+    }
+    if (PENDING_STATUSES.has(status) || status === "" || status === "completed" || conclusion === "neutral") {
+      pending ??= { name: externalCheckName, state: "pending", code: "pending", detail: conclusion || status || "no conclusion", url, run_id: runId };
+      continue;
+    }
+    // An unknown non-terminal status is not a pass. Report pending rather than
+    // inventing a conclusion; the bounded wait turns it into gate_pending.
+    pending ??= { name: externalCheckName, state: "pending", code: "pending", detail: status, url, run_id: runId };
+  }
+  if (pending) return pending;
+  const first = runs[0];
+  return {
+    name: externalCheckName,
+    state: "success",
+    code: "passed",
+    url: checkRunLink(first),
+    run_id: typeof first?.id === "string" ? first.id : null,
+  };
 }
 
-/** Compatibility helper: a failed gate, or null for pending/success. */
+/**
+ * Compatibility helper for recovery: a genuinely failed gate, or null.
+ *
+ * Missing or malformed check data is not evidence that the deployment failed
+ * its gate, so recovery still probes the deployment instead of skipping it.
+ */
 export function ciGateFailure(checks, externalCheckName = "ci-gate") {
   const state = ciGateState(checks, externalCheckName);
-  return state.state === "failed" ? state : null;
+  return state.state === "failed" && state.code === "check_failed" ? state : null;
 }
 
-async function readCiGateState(vercel, deploymentId) {
-  if (!deploymentId) return { name: "ci-gate", state: "pending", url: null };
-  try {
-    const body = await vercel.readDeploymentChecks(deploymentId);
-    return ciGateState(Array.isArray(body) ? body : body?.runs ?? body?.checks);
-  } catch (error) {
-    if (error?.status === 404) return { name: "ci-gate", state: "pending", url: null };
-    // A transient checks API outage must not be confused with a live release
-    // failure: alias/digest verification still decides the outcome.
-    if (error instanceof AuthError) throw error;
-    return { name: "ci-gate", state: "pending", url: null };
+/** Read the gate once. API errors and malformed bodies are hard failures. */
+export async function readCiGateState(vercel, deploymentId, externalCheckName = "ci-gate") {
+  if (typeof deploymentId !== "string" || !DEPLOYMENT_ID_RE.test(deploymentId)) {
+    return {
+      name: externalCheckName,
+      state: "identity_unresolved",
+      code: "identity_unresolved",
+      detail: "deployment id is not a resolved dpl_... id; refusing to read checks",
+      url: null,
+    };
   }
+  let body;
+  try {
+    body = await vercel.readDeploymentChecks(deploymentId);
+  } catch (error) {
+    if (error instanceof AuthError) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      name: externalCheckName,
+      state: "failed",
+      code: "api_error",
+      detail: `check-runs API failed: ${message}`,
+      url: null,
+    };
+  }
+  if (Array.isArray(body)) return ciGateState(body, externalCheckName);
+  const runs = body?.runs ?? body?.checks;
+  if (runs === undefined) {
+    return {
+      name: externalCheckName,
+      state: "failed",
+      code: "malformed_payload",
+      detail: "check-runs response has no runs list",
+      url: null,
+    };
+  }
+  return ciGateState(runs, externalCheckName);
 }
 
 function parseReadyBody(text) {
@@ -496,8 +765,13 @@ export async function probeDeployment({ origin, bypass, expectedDigest, timeoutM
 }
 
 /**
- * Poll the canonical alias and /readyz until the alias points at the target
- * deployment and serves the expected digest.
+ * Poll the canonical alias, liveness/readiness and gate until one exact,
+ * immutable release is proven.
+ *
+ * Green requires all of: a resolved dpl_... id, alias target === that id,
+ * /healthz=200, /readyz=200 with the expected digest, and ci-gate success.
+ * Distinct failures: identity_unresolved, gate_failed, gate_pending,
+ * alias_mismatch, digest_mismatch.
  */
 export async function waitForCanonical({
   expectedDigest,
@@ -510,15 +784,30 @@ export async function waitForCanonical({
   now = Date.now,
   sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
 }) {
+  const emptyReady = { healthStatus: null, readyStatus: null, digest: null };
+  if (typeof targetDeploymentId !== "string" || !DEPLOYMENT_ID_RE.test(targetDeploymentId)) {
+    return {
+      state: "identity_unresolved",
+      detail: "target deployment id is not a resolved dpl_... id",
+      aliasTarget: null,
+      ready: emptyReady,
+      ci: null,
+    };
+  }
   const deadline = now() + timeoutMs;
   let aliasTarget = null;
-  let ready = { healthStatus: null, readyStatus: null, digest: null };
+  let ready = emptyReady;
   let lastError = null;
   let lastCi = null;
   for (;;) {
     const ci = await readCiGate();
     lastCi = ci;
-    if (ci?.state === "failed") return { state: "ci_failed", aliasTarget, ready, ci };
+    if (ci?.state === "identity_unresolved") {
+      return { state: "identity_unresolved", detail: ci.detail ?? "deployment identity is unresolved", aliasTarget, ready, ci };
+    }
+    if (ci?.state === "failed") {
+      return { state: "gate_failed", detail: ci.detail ?? "ci-gate failed", aliasTarget, ready, ci };
+    }
     try {
       aliasTarget = await readAlias();
       lastError = null;
@@ -530,19 +819,33 @@ export async function waitForCanonical({
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
     }
-    const targetReached = targetDeploymentId ? aliasTarget === targetDeploymentId : typeof aliasTarget === "string" && aliasTarget.length > 0;
-    if (targetReached && ready.readyStatus === 200 && ready.digest === expectedDigest) {
+    const aliasMatches = aliasTarget === targetDeploymentId;
+    const liveGreen =
+      aliasMatches &&
+      ready.healthStatus === 200 &&
+      ready.readyStatus === 200 &&
+      ready.digest === expectedDigest &&
+      ci?.state === "success";
+    if (liveGreen) {
       return { state: "ready", aliasTarget, ready, ci: lastCi };
     }
     if (now() >= deadline) {
-      if (!targetReached) {
-        // Pending is not a failure. Report that the bounded wait expired while
-        // the gate was still pending, rather than inventing a CI failure.
-        return { state: lastCi?.state === "pending" ? "ci_pending" : "not_promoted", aliasTarget, ready, ci: lastCi, error: lastError };
+      const detail = {
+        alias_target: aliasTarget,
+        health_status: ready.healthStatus,
+        ready_status: ready.readyStatus,
+        digest: ready.digest,
+      };
+      if (ci?.state !== "success") {
+        // A gate that was never positively confirmed is pending, not a failure.
+        return { state: "gate_pending", detail, aliasTarget, ready, ci: lastCi, error: lastError };
       }
-      return { state: "digest_mismatch", aliasTarget, ready, ci: lastCi, error: lastError };
+      if (!aliasMatches) {
+        return { state: "alias_mismatch", detail, aliasTarget, ready, ci: lastCi, error: lastError };
+      }
+      return { state: "digest_mismatch", detail, aliasTarget, ready, ci: lastCi, error: lastError };
     }
-    await sleep(pollMs);
+    await sleep(Math.min(pollMs, Math.max(1, deadline - now())));
   }
 }
 
@@ -721,13 +1024,16 @@ export async function main(env = process.env, cwd = process.cwd(), fetchImpl = f
     ok: false,
     source_sha: sourceSha(env.EGA_VERIFY_SOURCE_SHA?.trim() || env.GITHUB_SHA?.trim() || null),
     canonical_alias: env.VERCEL_CANONICAL_ALIAS ?? null,
-    deployment_id: env.EGA_VERIFY_TARGET_DEPLOYMENT_ID ?? null,
-    deployment_url: env.EGA_VERIFY_DEPLOYMENT_URL ?? null,
+    deployment_id: null,
+    deployment_url: null,
+    deployment_project_id: null,
+    deployment_lookup: null,
     canonical_origin: env.EGA_VERIFY_ORIGIN ?? DEFAULT_ORIGIN,
     release_digest: null,
     skill_count: null,
     snapshot_rows: null,
     canonical_alias_target: null,
+    failure_diagnostic: null,
     tstack: [],
     checks: [],
   };
@@ -739,7 +1045,6 @@ export async function main(env = process.env, cwd = process.cwd(), fetchImpl = f
     summary.skill_count = expected.skills.length;
     summary.snapshot_rows = expected.snapshotRows;
     summary.canonical_alias = config.vercel.canonicalAlias;
-    summary.deployment_id = config.targetDeploymentId;
     summary.deployment_url = config.deploymentUrl;
     summary.canonical_origin = config.origin;
 
@@ -751,33 +1056,53 @@ export async function main(env = process.env, cwd = process.cwd(), fetchImpl = f
       timeoutMs: Math.min(30_000, config.timeoutMs),
     });
 
-    // A GitHub deployment_status event exposes the deployment URL, not the
-    // Vercel deployment id. Resolve the immutable id before checking the gate
-    // or the alias, so a same-digest deployment elsewhere cannot satisfy the
-    // verification.
-    if (!config.targetDeploymentId && config.deploymentUrl) {
-      try {
-        const deployment = await vercel.readDeployment(config.deploymentUrl);
-        if (typeof deployment?.id === "string" && /^dpl_/.test(deployment.id)) {
-          config.targetDeploymentId = deployment.id;
-          summary.deployment_id = deployment.id;
-        }
-      } catch (error) {
-        if (error instanceof AuthError) throw error;
-        // Leave the id unresolved; the caller will verify the canonical digest
-        // without claiming provenance from an unmapped deployment URL.
-      }
+    // A GitHub deployment_status event exposes a deployment URL, not the
+    // Vercel deployment id. Resolve the immutable id first. Every later read
+    // (gate, alias, digest) is bound to that exact id, so a same-digest
+    // deployment elsewhere cannot satisfy the verification.
+    const identity = await resolveDeploymentIdentity({
+      deploymentUrl: config.deploymentUrl,
+      targetDeploymentId: config.targetDeploymentId,
+      readDeployment: (lookup) => vercel.readDeployment(lookup),
+      expectedProjectId: config.vercel.projectId,
+      expectedSha: config.sourceSha,
+    });
+    if (!identity.ok) {
+      summary.checks.push({
+        name: "deployment_identity",
+        ok: false,
+        diagnostic: identity.diagnostic,
+        detail: identity.reason,
+      });
+      return failureSummary(summary, EXIT_CONFIG, identity.reason, {
+        failure_diagnostic: identity.diagnostic,
+        identity: {
+          lookup: identity.lookup ?? null,
+          deployment_url: config.deploymentUrl,
+          requested_deployment_id: config.targetDeploymentId,
+        },
+      });
     }
+    config.targetDeploymentId = identity.deploymentId;
+    summary.deployment_id = identity.deploymentId;
+    summary.deployment_project_id = identity.deployment.projectId ?? null;
+    summary.deployment_lookup = identity.lookup;
 
     const gate = await readCiGateState(vercel, config.targetDeploymentId);
+    if (gate.state === "identity_unresolved") {
+      return failureSummary(summary, EXIT_CONFIG, gate.detail, { failure_diagnostic: "identity_unresolved", ci_gate: gate });
+    }
     if (gate.state === "failed") {
-      summary.checks.push({ name: "ci-gate", ok: false, state: gate.state });
-      return failureSummary(summary, EXIT_NOT_PROMOTED, `Vercel deployment check ci-gate is ${gate.detail ?? gate.state}`, { ci_gate: gate });
+      summary.checks.push({ name: "ci-gate", ok: false, state: gate.state, code: gate.code ?? null, detail: gate.detail ?? null });
+      return failureSummary(summary, EXIT_NOT_PROMOTED, `Vercel deployment check ci-gate is ${gate.detail ?? gate.state}`, {
+        ci_gate: gate,
+        failure_diagnostic: "gate_failed",
+      });
     }
 
-    if (config.deploymentUrl) {
+    if (identity.probeOrigin) {
       const probe = await probeDeployment({
-        origin: config.deploymentUrl,
+        origin: identity.probeOrigin,
         bypass: config.bypass,
         expectedDigest: expected.digest,
         timeoutMs: config.timeoutMs,
@@ -800,11 +1125,15 @@ export async function main(env = process.env, cwd = process.cwd(), fetchImpl = f
           // An unreadable alias is treated as not promoted: no recovery.
         }
         summary.canonical_alias_target = aliasTarget;
-        const promoted = config.targetDeploymentId ? aliasTarget === config.targetDeploymentId : false;
+        const promoted = aliasTarget === config.targetDeploymentId;
         if (promoted) {
-          return failureSummary(summary, EXIT_LIVE_FAILED, `deployment-specific runtime is ${probe.state} after promotion`);
+          return failureSummary(summary, EXIT_LIVE_FAILED, `deployment-specific runtime is ${probe.state} after promotion`, {
+            failure_diagnostic: "digest_mismatch",
+          });
         }
-        return failureSummary(summary, EXIT_NOT_PROMOTED, `deployment-specific runtime is ${probe.state} before promotion`);
+        return failureSummary(summary, EXIT_NOT_PROMOTED, `deployment-specific runtime is ${probe.state} before promotion`, {
+          failure_diagnostic: "alias_mismatch",
+        });
       }
     }
 
@@ -823,21 +1152,37 @@ export async function main(env = process.env, cwd = process.cwd(), fetchImpl = f
       ok: wait.state === "ready",
       state: wait.state,
       target: wait.aliasTarget,
+      health_status: wait.ready.healthStatus,
       ready_status: wait.ready.readyStatus,
       digest: wait.ready.digest,
     });
-    if (wait.state === "ci_failed") {
-      return failureSummary(summary, EXIT_NOT_PROMOTED, `Vercel deployment check ci-gate is ${wait.ci.detail ?? wait.ci.state}`, { ci_gate: wait.ci });
+    if (wait.state === "identity_unresolved") {
+      return failureSummary(summary, EXIT_CONFIG, wait.detail, { failure_diagnostic: "identity_unresolved" });
     }
-    if (wait.state === "ci_pending") {
+    if (wait.state === "gate_failed") {
+      return failureSummary(summary, EXIT_NOT_PROMOTED, `Vercel deployment check ci-gate is ${wait.ci.detail ?? wait.ci.state}`, {
+        ci_gate: wait.ci,
+        failure_diagnostic: "gate_failed",
+      });
+    }
+    if (wait.state === "gate_pending") {
       summary.checks.push({ name: "ci-gate", ok: false, state: "pending", url: wait.ci?.url ?? null });
-      return failureSummary(summary, EXIT_NOT_PROMOTED, "Vercel deployment check ci-gate was still pending when the bounded wait expired", { ci_gate: wait.ci });
+      return failureSummary(summary, EXIT_NOT_PROMOTED, "Vercel deployment check ci-gate was still pending when the bounded wait expired", {
+        ci_gate: wait.ci,
+        failure_diagnostic: "gate_pending",
+      });
     }
-    if (wait.state === "not_promoted") {
-      return failureSummary(summary, EXIT_NOT_PROMOTED, "canonical alias was not promoted to the target deployment");
+    if (wait.state === "alias_mismatch") {
+      return failureSummary(summary, EXIT_NOT_PROMOTED, "canonical alias was not promoted to the target deployment", {
+        failure_diagnostic: "alias_mismatch",
+      });
     }
     if (wait.state !== "ready") {
-      return failureSummary(summary, EXIT_LIVE_FAILED, "canonical alias serves an unexpected release digest");
+      // Alias matched the exact immutable id and the gate passed, so this is a
+      // genuine post-promotion live failure and keeps the recovery contract.
+      return failureSummary(summary, EXIT_LIVE_FAILED, "canonical alias serves an unexpected release digest or unhealthy runtime", {
+        failure_diagnostic: "digest_mismatch",
+      });
     }
 
     const catalog = await verifyCatalog({
