@@ -44,7 +44,7 @@ deployment, alias change, rollback, or production write.
 
 | Step | Repository / artifact | State |
 | --- | --- | --- |
-| 1 | `egawilldoit/skills` PR #20 | **Merged.** Active skills removed; history, license, notices, validation scripts, and the historical fixture pin `8f264fc5fcb5691694c3653287f4d9370c5b025c` kept. |
+| 1 | `egawilldoit/skills` PR #20 (base `5ec137b05995219d11ff6633263fc855bf6fbeab`) | **Merged.** Active skills removed; history, license, notices, validation scripts, and the historical fixture pin `8f264fc5fcb5691694c3653287f4d9370c5b025c` kept. The reset of source `main` must not rewrite the pin: the historical baseline stays pinned for source-manager tests. |
 | 2 | `egawilldoit/ega-skills` PR #203 | **Merged** at `dc5a74a9d2086c2522875b2c1e74cd8cdcf7b908`. Zero-skill `hub-release.json`, matching `release-package.json`, regenerated catalog, empty-state console, `previous-hub-release.json` retained. |
 | 3 | Native Vercel production publish from `main` | The production alias is assigned only after the required `ci-gate` Deployment Check succeeds (`requires: deployment-url`, `blocks: deployment-alias`, `targets: ["production"]`). |
 | 4 | Canonical release identity | Zero skills; release digest `sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c`. |
