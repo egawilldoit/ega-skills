@@ -6,7 +6,14 @@ Status: **merged and live.** Both reset PRs are merged:
 - platform artifact reset — `egawilldoit/ega-skills` PR #203, merge commit
   `dc5a74a9d2086c2522875b2c1e74cd8cdcf7b908`;
 - verifier stabilization — `egawilldoit/ega-skills` PR #204, merge commit
-  `1fbca5f1ea9e8344b8d001684478daabf68a4d12` (current `main` head).
+  `1fbca5f1ea9e8344b8d001684478daabf68a4d12`;
+- production evidence record — `egawilldoit/ega-skills` PR #205, merge commit
+  `b9c55c992595f6cbb9162a88b748027ccfa10b9f`.
+
+**Pre-Work Stabilization Gate: CLOSED — ready for Pilot Skill #1.** All
+Definition-of-Done items are evidenced with direct production observations; the
+remaining destructive-recovery drill is explicitly separate future work and is
+not a precondition for controlled skill creation.
 
 The zero-skill release is live on canonical production
 `https://ega-skills-mcp.vercel.app` at release digest
@@ -281,6 +288,32 @@ canonical HTTPS probes) or **not proven**. No mocked result is counted as live.
 | Gate in verifier summary | The success path does not append a `ci-gate` entry to `checks`; `waitForCanonical` returns green only when its gate sample is `success`, and the real Vercel check-run above independently confirms `conclusion: succeeded`. |
 | Source editor guards | Read-only negative checks on the deployed console: unauthenticated `GET /api/source-editor` and `/api/source-skills` → 401 `E_WEB_UNAUTHENTICATED`; wrong Origin → 403 `E_SOURCE_ORIGIN`. The positive owner path and non-owner rejection are **not proven** locally. |
 
+## Production Source Editor proof (23 November 2026)
+
+Read-only GETs were issued against the canonical console origin
+`https://ega-skills-web-console.vercel.app` (exact match for
+`EGA_SOURCE_EDITOR_ORIGIN`, no trailing slash). Two short-lived Supabase user
+sessions were minted from the allowlisted owner subject
+`a230b33c-7160-46e9-80de-da6ea00dab26` and from a separate non-allowlisted
+user. All credentials were held in `0600` files under `/tmp` and deleted
+immediately after the checks; no token, admin key, or
+`EGA_SOURCE_GITHUB_TOKEN` value was printed or recorded.
+
+| Caller | Endpoint | Origin header | HTTP | Redacted result |
+| --- | --- | --- | --- | --- |
+| Owner | `GET /api/source-editor` | canonical | **200** | `{"enabled":true}` |
+| Owner | `GET /api/source-skills` | canonical | **200** | `{"source":"egawilldoit/skills","published":false,"sha":"e1c1b7e7730fcf4293b7d4e282b1044a21d4cf42","offset":0,"limit":30,"total":0,"items":[]}` |
+| Non-owner | `GET /api/source-editor` | canonical | **403** | `{"error":{"code":"E_SOURCE_FORBIDDEN","message":"This account cannot manage source skills."}}` |
+| Unauthenticated | `GET /api/source-editor` | canonical | **401** | `{"error":{"code":"E_WEB_UNAUTHENTICATED",...}}` |
+| Owner | `GET /api/source-editor` | `https://example.invalid` | **403** | `{"error":{"code":"E_SOURCE_ORIGIN","message":"Request origin is not allowed."}}` |
+
+The `200` from `/api/source-skills` proves the deployed
+`EGA_SOURCE_GITHUB_TOKEN` can read `egawilldoit/skills` `main` through
+`SourceGithub.mainSha()` and `SourceGithub.snapshot()` without exposing the
+token: the response reports the exact zero-skill source SHA and an empty item
+list. No proposal, import, upload, or other POST route was called; no source
+branch, commit, or PR was created or changed. Security guards were not modified.
+
 ## Evidence boundaries
 
 **Established facts**
@@ -311,18 +344,25 @@ canonical HTTPS probes) or **not proven**. No mocked result is counted as live.
   production check-run payload; the full-origin 404 was reproduced as the
   original root cause.
 
-**Still unproven**
+**Still unproven / explicitly deferred**
 
-- Authenticated owner read-only `GET /api/source-editor` and
-  `GET /api/source-skills` (zero items, source SHA
-  `e1c1b7e7730fcf4293b7d4e282b1044a21d4cf42`) and non-owner rejection. Only the
-  unauthenticated and wrong-origin negative guards have been observed live.
 - Destructive recovery remains undemonstrated on a disposable live Vercel
-  project. Focused tests do not substitute for live platform evidence, and the
-  canonical service must not be broken to close this gap.
+  project. That is a separate future operations drill and must never be
+  performed on canonical production; focused tests do not substitute for live
+  platform evidence.
+- `egawilldoit/skills` PR #11 (draft video-knowledge addition) and PR #6 (older
+  source documentation) remain quarantined pending a separate, deliberately
+  reviewed decision. No skill was added and no PR was unquarantined during
+  stabilization.
 - The 18 November URL failure is reproduced in unit tests; the live fix is
-  evidenced by the dry-run and the green verifier run above, not by this
+  evidenced by the dry-run and the green verifier runs above, not by this
   document alone.
+
+The production Source Editor proof above closes the final gate item. The next
+work is the controlled Pilot Skill #1 lifecycle: create one real skill in the
+console, submit and review a source PR, regenerate the platform artifact in a
+separate PR, then let native CI/Vercel publish and verify it. Do not proceed to
+Skill #2 or bulk catalog growth until Skill #1 succeeds end to end.
 
 ## References
 
