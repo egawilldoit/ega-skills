@@ -4,16 +4,18 @@ Status: **merged and live.** Both reset PRs are merged:
 
 - source catalog reset — `egawilldoit/skills` PR #20;
 - platform artifact reset — `egawilldoit/ega-skills` PR #203, merge commit
-  `dc5a74a9d2086c2522875b2c1e74cd8cdcf7b908`.
+  `dc5a74a9d2086c2522875b2c1e74cd8cdcf7b908`;
+- verifier stabilization — `egawilldoit/ega-skills` PR #204, merge commit
+  `1fbca5f1ea9e8344b8d001684478daabf68a4d12` (current `main` head).
 
 The zero-skill release is live on canonical production
 `https://ega-skills-mcp.vercel.app` at release digest
 `sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c`.
 
-This document records the operating model, the merged reset, the 18 November
+This document records the operating model, the merged resets, the 18 November
 verifier identity incident, the parser and identity contracts that now prevent
-it, and the evidence that is still required after merge. It does not authorize a
-deployment, alias change, rollback, or production write.
+it, and the production evidence observed after the stabilization merge. It does
+not authorize a deployment, alias change, rollback, or production write.
 
 ## Operating model
 
@@ -48,7 +50,7 @@ deployment, alias change, rollback, or production write.
 | 2 | `egawilldoit/ega-skills` PR #203 | **Merged** at `dc5a74a9d2086c2522875b2c1e74cd8cdcf7b908`. Zero-skill `hub-release.json`, matching `release-package.json`, regenerated catalog, empty-state console, `previous-hub-release.json` retained. |
 | 3 | Native Vercel production publish from `main` | The production alias is assigned only after the required `ci-gate` Deployment Check succeeds (`requires: deployment-url`, `blocks: deployment-alias`, `targets: ["production"]`). |
 | 4 | Canonical release identity | Zero skills; release digest `sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c`. |
-| 5 | Hardened verifier production run | **Pending Phase 4.** See [Evidence boundaries](#evidence-boundaries). |
+| 5 | Hardened verifier production run | **Green.** See [Production evidence](#production-evidence-after-pr-204). |
 
 The gate that binds the platform steps is `ci-gate`; the deployment check that
 binds the Vercel step is the production Deployment Check whose stable external
@@ -261,6 +263,24 @@ production release.
 - `scripts/ci/test-ownership.json` fails closed on discovered-test drift; new
   tests must be registered there.
 
+## Production evidence (after PR #204)
+
+Evidence labels below are **hosted production** (GitHub Actions, Vercel REST,
+canonical HTTPS probes) or **not proven**. No mocked result is counted as live.
+
+| Item | Observed evidence |
+| --- | --- |
+| Stabilization merge | PR #204 merged at `1fbca5f1ea9e8344b8d001684478daabf68a4d12`; main CI run `45171221447` passed, including `ci-gate`. |
+| Native publish | Vercel Git production deployment `dpl_7HVfsFYrivka3wSfZWSfGgjzQBQD` (`ega-skills-th4n6j1do-…`), READY, `meta.githubCommitSha = 1fbca5f…`, `ref = main`. The canonical alias was assigned by Vercel after the required check; no manual promotion. |
+| Required check | Real `/v2/deployments/dpl_7HVfs…/check-runs` payload: `{runs:[1]}`, `source.externalCheckName = ci-gate`, `name = GitHub CI gate`, `status = completed`, `conclusion = succeeded`, link in `externalUrl`. |
+| Health and digest | Canonical `/healthz` 200 `{"status":"ok"}`; `/readyz` 200 `{"status":"ready"}` with digest `sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c`. |
+| Verifier first run | Run `45171816046` (deployment_status) failed with exit 2 and `failure_diagnostic: identity_unresolved` because the stored GitHub `VERCEL_TOKEN` returned HTTP 403. This was a credential failure, not a verifier bug: the code failed closed, did not recover, and the alias stayed on the merge-SHA deployment. |
+| Credential repair | A replacement team-scoped Vercel token was validated read-only against `/v2/user`, `/v13/deployments/{hostname}`, `/v4/aliases/{alias}` and `/v2/deployments/{id}/check-runs` (all 200), then stored as the `VERCEL_TOKEN` GitHub secret. |
+| Green verifier | Run `45174809527` (`workflow_dispatch` for the exact merge SHA, deployment URL and id) succeeded: `ok: true`, `exit_code: 0`, `failure_diagnostic: null`, `deployment_id = canonical_alias_target = dpl_7HVfs…`, `release_digest` as above, `skill_count = 0`, `snapshot_rows = 0`, `verified_at = 2026-11-23T12:29:48.517Z`. Checks: `deployment_ready`, `canonical_alias`, `tools/list`, `inspect_all` (0), `get_content_l2` (0), `search_empty` (0). No recovery ran and no alias write occurred. |
+| Authenticated MCP | The green run's `tools/list` exposed exactly `get_content`, `inspect`, `resolve`, `search`; the zero-skill release performed zero inspect and zero L2 content reads and `search_empty` reported zero results bound to the expected digest. The raw `[]` body is not printed in the summary. |
+| Gate in verifier summary | The success path does not append a `ci-gate` entry to `checks`; `waitForCanonical` returns green only when its gate sample is `success`, and the real Vercel check-run above independently confirms `conclusion: succeeded`. |
+| Source editor guards | Read-only negative checks on the deployed console: unauthenticated `GET /api/source-editor` and `/api/source-skills` → 401 `E_WEB_UNAUTHENTICATED`; wrong Origin → 403 `E_SOURCE_ORIGIN`. The positive owner path and non-owner rejection are **not proven** locally. |
+
 ## Evidence boundaries
 
 **Established facts**
@@ -278,25 +298,31 @@ production release.
   verifier coverage. This evidence remains valid for the code and heads it
   exercised, but it is not production acceptance.
 
-**Newly required production evidence (Phase 4)**
+**Production evidence now on record**
 
-- Run `verify-release.yml` against the merged `main` release with the hardened
-  verifier. Exit 0 must show the resolved `dpl_...` id, `canonical_alias_target`
-  equal to that id, the zero-skill digest
-  `sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c`,
-  and a `ci-gate` link on `externalUrl`.
-- Confirm in the run summary that `failure_diagnostic` is `null` on success and
-  that no recovery step ran.
-- Hosted CI for the Phase 2 verifier change is not asserted here; the PR checks
-  page is authoritative for the exact submitted revision.
+- PR #204 exact-head and synthetic-merge CI passed, then main CI run
+  `45171221447` passed; the PR checks page is authoritative for the submitted
+  revision.
+- Green verifier run `45174809527` for merge SHA `1fbca5f…`, with the resolved
+  immutable id, matching alias target, expected digest, zero-skill MCP surface,
+  `failure_diagnostic: null`, and no recovery.
+- Live identity resolution and gate classification were additionally dry-run
+  against the real Vercel API with the hardened code and against the canonical
+  production check-run payload; the full-origin 404 was reproduced as the
+  original root cause.
 
-**Not yet demonstrated**
+**Still unproven**
 
+- Authenticated owner read-only `GET /api/source-editor` and
+  `GET /api/source-skills` (zero items, source SHA
+  `e1c1b7e7730fcf4293b7d4e282b1044a21d4cf42`) and non-owner rejection. Only the
+  unauthenticated and wrong-origin negative guards have been observed live.
 - Destructive recovery remains undemonstrated on a disposable live Vercel
   project. Focused tests do not substitute for live platform evidence, and the
   canonical service must not be broken to close this gap.
-- The 18 November failure mode is reproduced in tests only; the live fix is
-  proven by the Phase 4 run above, not by this document.
+- The 18 November URL failure is reproduced in unit tests; the live fix is
+  evidenced by the dry-run and the green verifier run above, not by this
+  document alone.
 
 ## References
 
@@ -309,3 +335,7 @@ production release.
 - Regression tests: [`tests/release/verify-live.test.mjs`](../../tests/release/verify-live.test.mjs),
   [`tests/ci/clean-catalog-regression.test.mjs`](../../tests/ci/clean-catalog-regression.test.mjs),
   [`tests/release/clean-release-lifecycle.test.mjs`](../../tests/release/clean-release-lifecycle.test.mjs).
+- Hosted evidence: [stabilization PR #204](https://github.com/egawilldoit/ega-skills/pull/204),
+  [main CI run 45171221447](https://github.com/egawilldoit/ega-skills/actions/runs/45171221447),
+  [failed verifier run 45171816046](https://github.com/egawilldoit/ega-skills/actions/runs/45171816046),
+  [green verifier run 45174809527](https://github.com/egawilldoit/ega-skills/actions/runs/45174809527).
