@@ -69,7 +69,7 @@ test("ega-skills --help prints the CLI surface and exits cleanly", () => {
       "  ega-skills hub intake plan <repository-or-folder> --namespace <namespace> --source-id <id> --commit <sha> --root <path> --output <plan.json>",
       "  ega-skills hub intake stage --plan <plan.json> [<hub-dir>]",
       "  ega-skills hub intake apply (--plan <plan.json>|--candidate <candidate.json|digest>) [<hub-dir>]",
-      "  ega-skills hub intake review --candidate <plan.json|digest> --decision <approve|reject> (--expected-revision <N>|--expected-revisions <json-file>) [<hub-dir>]",
+      "  ega-skills hub intake review --candidate <plan.json|digest> --decision <approve|reject> (--expected-revision <N>|--expected-revisions <json-file>) [--authorize-removals] [<hub-dir>]",
       "  ega-skills hub intake derive --candidate <plan.json|digest> --patch <patch.json> --owned-id <namespace/name> [<hub-dir>]",
       "  ega-skills hub release preflight [<hub-dir>]",
       "  ega-skills hub release project --hub <hub-dir> --against <release.json|artifact-dir> --plan <plan.json> --policy <policy.json>",
@@ -402,6 +402,21 @@ sources:
   assert.equal(persistedPlan.payload.source_id, "upstream");
   assert.equal(persistedPlan.payload.target_commit, commitB);
 
+  // Contract B apply is reviewed: the exact plan must be approved first.
+  const review = runCli(
+    "hub",
+    "intake",
+    "review",
+    "--candidate",
+    planFile,
+    "--decision",
+    "approve",
+    "--expected-revision",
+    "0",
+    hub,
+  );
+  assert.equal(review.status, 0, review.stderr);
+
   const update = runCli(
     "hub",
     "update",
@@ -423,6 +438,19 @@ sources:
   assert.equal(transition.status, 0, transition.stderr);
   const transitionPlan = JSON.parse(readFileSync(transitionPlanFile, "utf8"));
   assert.deepEqual(transitionPlan.payload.added_skills.map((entry) => entry.skill_ref), ["upstream/beta"]);
+  const transitionReview = runCli(
+    "hub",
+    "intake",
+    "review",
+    "--candidate",
+    transitionPlanFile,
+    "--decision",
+    "approve",
+    "--expected-revision",
+    "0",
+    hub,
+  );
+  assert.equal(transitionReview.status, 0, transitionReview.stderr);
   const transitionApply = runCli("hub", "update", "--plan", transitionPlanFile, hub);
   assert.equal(transitionApply.status, 0, transitionApply.stderr);
   assert.match(readFileSync(join(hub, "sources.lock.yaml"), "utf8"), /- skills\n/);

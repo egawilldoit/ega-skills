@@ -26,6 +26,8 @@ export {
 } from "./hub/quarantine.js";
 export type { CanonicalSourceManifestEntry, ExtractedTree, ManifestScope, TreeManifestEntry } from "./hub/quarantine.js";
 export { checkForUpdates } from "./hub/planning.js";
+export { verifiedUpdatePlan, verifyUpdatePlan } from "./hub/update-plan.js";
+export type { VerifiedUpdatePlan } from "./hub/update-plan.js";
 export { digestStagedTree } from "./hub/quarantine.js";
 export {
   clearJournal,
@@ -98,9 +100,11 @@ export {
   resolveCandidateDocument,
   verifyOwnedDerivativeCandidate,
   verifyOwnedDerivativeStage,
+  verifyUpdatePlanCandidate,
   writeOwnedDerivativeCandidate,
 } from "./intake/candidate.js";
 export type {
+  IntakeApprovalKind,
   IntakeCandidateDocument,
   OwnedDerivativeCandidateDocument,
   OwnedDerivativeCandidatePayload,
@@ -110,16 +114,21 @@ export type {
 export { applyAdoptionPlan } from "./intake/adopt.js";
 export type { AdoptionApplyOptions, AdoptionApplyResult } from "./intake/adopt.js";
 export {
+  PLAN_REVIEW_OBJECT_TYPE,
+  PLAN_REVIEW_SCHEMA_VERSION,
   REVIEW_OBJECT_TYPE,
   REVIEW_SCHEMA_VERSION,
   REVIEW_BATCH_OBJECT_TYPE,
   REVIEW_BATCH_SCHEMA_VERSION,
   latestReviews,
+  latestVersionReviews,
+  readPlanReviewRecords,
   readReviewRecords,
   requireCandidateApproval,
+  versionReviewHistory,
   writeCandidateReview,
 } from "./intake/review-store.js";
-export type { ReviewBatchDecision, ReviewBatchDocument, ReviewBatchPayload, ReviewDecision, ReviewRecordDocument, ReviewRecordPayload, ReviewWriteResult } from "./intake/review-store.js";
+export type { PlanReviewDocument, PlanReviewPayload, ReviewBatchDecision, ReviewBatchDocument, ReviewBatchPayload, ReviewDecision, ReviewRecordDocument, ReviewRecordPayload, ReviewWriteResult } from "./intake/review-store.js";
 export { approvalSetDigest, preflightPublication, PUBLICATION_OBJECT_TYPE, PUBLICATION_SCHEMA_VERSION, verifyPublicationPreflight } from "./intake/publication.js";
 export type {
   PublicationBlocker,

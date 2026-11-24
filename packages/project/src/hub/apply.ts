@@ -12,9 +12,7 @@ import type { Dirent } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { stringify as stringifyYaml } from "yaml";
-import { verifyEnvelope } from "@ega-skills/hashing";
 import { HubError } from "./errors.js";
-import { COMMIT_RE, SHA256_RE, assertRelativePosix, assertSortedUnique, assertSourceId, isPlainObject } from "./guards.js";
 import { acquireOwnerTokenLock } from "./mutation-lock.js";
 import {
   clearJournal,
@@ -31,9 +29,10 @@ import {
 import { readAdoptionJournal } from "./journal.js";
 import type { HubJournal } from "./journal.js";
 import { digestStagedTree } from "./quarantine.js";
-import { parseSourcesLockYaml, type SourceLockRecord } from "./sources-lock.js";
+import { parseSourcesLockYaml, type SourceLockRecord, type SourcesLock } from "./sources-lock.js";
 import { sourceConfigDigest, type SourceConfig } from "./sources-config.js";
 import type { UpdatePlanDocument } from "./planning.js";
+import { verifiedUpdatePlan, type VerifiedUpdatePlan } from "./update-plan.js";
 import { buildHub } from "./builder.js";
 import { parseHubYaml } from "./hub-config.js";
 import { adoptedSourcePath } from "./paths.js";
@@ -104,6 +103,10 @@ export interface ApplyInput {
   prepareStage?: (stageDir: string) => void | Promise<void>;
   /** Current sources.yaml intent, supplied by the public orchestration path. */
   sourceConfig?: SourceConfig;
+  /** Reviewed-path approval gate. Invoked under the mutation lock after crash
+   *  recovery and before any staging or Hub mutation, so a pending recovery is
+   *  repaired first and an unapproved plan can never be applied. */
+  approvalCheck?: () => void;
 }
 
 function busyGuard<T>(fn: () => T): T {
@@ -143,14 +146,22 @@ function copyDirTree(src: string, dest: string): void {
 }
 
 /** Build the candidate lock and all adopted trees in isolation. This keeps
- * global catalog/alias/import invariants outside the irreversible swap. */
-async function validateProspectiveHub(hubDir: string, sourceId: string, stageDir: string, lockText: string): Promise<void> {
+ * global catalog/alias/import invariants outside the irreversible swap.
+ *
+ *  `sourcesText` lets the caller build either the *adopted* view (reconstructed
+ *  from the current lock, so a deliberate sources.yaml intent change does not
+ *  make the current state unbuildable) or the *prospective* view. */
+async function buildHubView(
+  hubDir: string,
+  sourcesText: string,
+  lockText: string,
+  stage?: { readonly sourceId: string; readonly stageDir: string },
+): Promise<{ readonly skills: readonly { skillId: string; versionHash: string }[] }> {
   const prospective = mkdtempSync(join(tmpdir(), "ega-hub-prospective-"));
   let registryHome: string | undefined;
   try {
-    for (const file of ["hub.yaml", "sources.yaml"]) {
-      writeFileDurable(join(prospective, file), readFileSync(join(hubDir, file)));
-    }
+    writeFileDurable(join(prospective, "hub.yaml"), readFileSync(join(hubDir, "hub.yaml")));
+    writeFileDurable(join(prospective, "sources.yaml"), new TextEncoder().encode(sourcesText));
     writeFileDurable(join(prospective, "sources.lock.yaml"), lockText);
     const hub = parseHubYaml(readFileSync(join(hubDir, "hub.yaml"), "utf8"));
     for (const owned of hub.owned) {
@@ -169,228 +180,167 @@ async function validateProspectiveHub(hubDir: string, sourceId: string, stageDir
     for (const name of readdirSync(adoptedExternal)) {
       const sourceTree = adoptedSourcePath(hubDir, name);
       const targetTree = adoptedSourcePath(prospective, name);
-      if (name === sourceId) copyDirTree(stageDir, targetTree);
+      if (stage !== undefined && name === stage.sourceId) copyDirTree(stage.stageDir, targetTree);
       else copyDirTree(sourceTree, targetTree);
     }
     const built = await buildHub(prospective);
     registryHome = built.registryHome;
+    return { skills: built.skills };
   } finally {
     if (registryHome !== undefined) rmSync(registryHome, { force: true, recursive: true });
     rmSync(prospective, { force: true, recursive: true });
   }
 }
 
-interface VerifiedPlan {
-  sourceId: string;
-  targetCommit: string;
-  newTreeDigest: string;
-  newSnapshotDigest: string;
-  expectedCommit: string;
-  expectedTreeDigest: string;
-  sourceConfigDigest: string;
-}
-
-const PLAN_KEYS = [
-  "added_skills",
-  "changed_skills",
-  "expected_old",
-  "extraction_contract",
-  "new_selected_tree_digest",
-  "new_vendored_snapshot_digest",
-  "provenance_changes",
-  "removed_skills",
-  "source_config_digest",
-  "source_id",
-  "target_commit",
-  "unselected_new_skills",
-] as const;
-const EXPECTED_OLD_KEYS = ["resolved_commit", "selected_skill_tree_digest"] as const;
-const SKILL_KEYS = ["skill_ref", "version_hash"] as const;
-const CHANGED_SKILL_KEYS = ["canonical_changed", "new_version", "old_version", "raw_changed", "skill_ref"] as const;
-const MUTABLE_REF_KEYS = new Set(["ref", "target_ref", "branch", "rev"]);
-const SKILL_REF_RE = /^[a-z0-9][a-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-function requireExactKeys(value: Record<string, unknown>, expected: readonly string[], what: string): void {
-  const actual = Object.keys(value).sort();
-  const sortedExpected = [...expected].sort();
-  if (actual.length !== sortedExpected.length || actual.some((key, index) => key !== sortedExpected[index])) {
-    throw new HubError("E_PLAN_SCHEMA", `${what} has unknown or missing fields`);
+/** Reconstruct the sources.yaml intent recorded by the adopted lock, so the
+ *  current catalog is buildable even while a config-change plan is pending. */
+function sourcesTextFromLock(lock: SourcesLock): string {
+  const sources: Record<string, unknown> = {};
+  for (const [name, record] of Object.entries(lock.sources).sort(([left], [right]) => left.localeCompare(right))) {
+    // The lock must be internally consistent with its own intent. While a
+    // reviewed config change is pending, sources.yaml cannot be the authority,
+    // so an edited or fabricated lock record fails closed here.
+    const intentDigest = sourceConfigDigest({
+      provenanceFiles: [...record.provenance_files],
+      namespace: record.namespace,
+      ref: record.requested_ref,
+      repository: record.repository,
+      selection: { roots: [...record.selection.roots] },
+      type: "git",
+    });
+    if (intentDigest !== record.source_config_digest) {
+      throw new HubError("E_LOCK_MISMATCH", `adopted lock record ${name} does not match its own source intent`);
+    }
+    sources[name] = {
+      namespace: record.namespace,
+      provenance_files: [...record.provenance_files],
+      ref: record.requested_ref,
+      repository: record.repository,
+      selection: { roots: [...record.selection.roots] },
+      type: "git",
+    };
   }
+  return stringifyYaml({ schema_version: 1, sources });
 }
 
-function rejectPlanNulls(value: unknown, path: string): void {
-  if (value === null) throw new HubError("E_PLAN_SCHEMA", `${path} must not be null`);
-  if (Array.isArray(value)) {
-    value.forEach((entry, index) => rejectPlanNulls(entry, `${path}[${index}]`));
-  } else if (isPlainObject(value)) {
-    Object.entries(value).forEach(([key, entry]) => rejectPlanNulls(entry, `${path}.${key}`));
+interface SkillVersionEntry {
+  readonly skillId: string;
+  readonly versionHash: string;
+}
+
+function namespaceVersions(skills: readonly SkillVersionEntry[], namespace: string): Map<string, string> {
+  const versions = new Map<string, string>();
+  const prefix = `${namespace}/`;
+  for (const skill of skills) {
+    if (skill.skillId.startsWith(prefix)) versions.set(skill.skillId, skill.versionHash);
   }
+  return versions;
 }
 
-function rejectMutablePlanRefs(value: unknown, path: string): void {
-  if (Array.isArray(value)) {
-    value.forEach((entry, index) => rejectMutablePlanRefs(entry, `${path}[${index}]`));
-  } else if (isPlainObject(value)) {
-    for (const [key, entry] of Object.entries(value)) {
-      if (MUTABLE_REF_KEYS.has(key)) {
-        throw new HubError("E_PLAN_REFETCH", `plan must not carry "${key}" (exact commit only)`);
-      }
-      rejectMutablePlanRefs(entry, `${path}.${key}`);
+function assertSortedPairSet<T extends { readonly skill_ref: string }>(declared: readonly T[], derived: readonly { readonly skillId: string }[], what: string): void {
+  if (declared.length !== derived.length) {
+    throw new HubError("E_PLAN_DIGEST", `plan ${what} set does not match the measured transition`);
+  }
+  for (let index = 0; index < declared.length; index += 1) {
+    if (declared[index]?.skill_ref !== derived[index]?.skillId) {
+      throw new HubError("E_PLAN_DIGEST", `plan ${what} set does not match the measured transition`);
     }
   }
 }
 
-function requirePlanList(value: unknown, field: string): unknown[] {
-  if (!Array.isArray(value)) throw new HubError("E_PLAN_SCHEMA", `plan payload ${field} must be a list`);
-  return value;
-}
-
-function requireSortedPlanStrings(value: unknown, field: string): string[] {
-  const list = requirePlanList(value, field);
-  if (list.some((entry) => typeof entry !== "string")) {
-    throw new HubError("E_PLAN_SCHEMA", `plan payload ${field} entries must be strings`);
-  }
-  const strings = list as string[];
-  try {
-    assertSortedUnique(strings, `plan payload ${field}`);
-    for (const entry of strings) assertRelativePosix(entry, `plan payload ${field}`);
-  } catch {
-    throw new HubError("E_PLAN_SCHEMA", `plan payload ${field} must contain sorted unique relative paths`);
-  }
-  return strings;
-}
-
-function requireSkillRef(value: unknown, field: string): string {
-  if (typeof value !== "string" || !SKILL_REF_RE.test(value)) {
-    throw new HubError("E_PLAN_SCHEMA", `plan ${field} must be a namespace/name reference`);
-  }
-  return value;
-}
-
-function requireSkillEntries(value: unknown, field: "added_skills" | "removed_skills"): string[] {
-  const list = requirePlanList(value, field);
-  const refs: string[] = [];
-  for (const [index, entry] of list.entries()) {
-    if (!isPlainObject(entry)) throw new HubError("E_PLAN_SCHEMA", `plan payload ${field}[${index}] must be an object`);
-    requireExactKeys(entry, SKILL_KEYS, `plan payload ${field}[${index}]`);
-    refs.push(requireSkillRef(entry["skill_ref"], `payload ${field}[${index}].skill_ref`));
-    if (typeof entry["version_hash"] !== "string" || !SHA256_RE.test(entry["version_hash"])) {
-      throw new HubError("E_PLAN_SCHEMA", `plan payload ${field}[${index}].version_hash must match sha256:<64hex>`);
+/** Bind the plan's declarations to the measured current -> prospective bytes.
+ *
+ *  Every declared list must equal the derived transition exactly: no extras,
+ *  omissions, duplicates or fabricated hashes. In particular an under-declared
+ *  removal (a deleted skill without REMOVAL authorization) and an undeclared
+ *  restore (a previously removed skill silently re-added) are refused. A
+ *  raw-only changed entry is allowed only when both builds contain the same
+ *  exact version. Runs before the journal opens, so the live Hub is untouched. */
+function verifyPlanTransition(
+  verified: VerifiedUpdatePlan,
+  namespace: string,
+  currentSkills: readonly SkillVersionEntry[],
+  prospectiveSkills: readonly SkillVersionEntry[],
+): void {
+  const prefix = `${namespace}/`;
+  for (const entry of [
+    ...verified.payload.added_skills,
+    ...verified.payload.removed_skills,
+    ...verified.payload.changed_skills,
+  ]) {
+    if (!entry.skill_ref.startsWith(prefix)) {
+      throw new HubError("E_PLAN_SCHEMA", `plan skill_ref ${entry.skill_ref} is outside the adopted namespace ${namespace}`);
     }
   }
-  try {
-    assertSortedUnique(refs, `plan payload ${field} skill_ref`);
-  } catch {
-    throw new HubError("E_PLAN_SCHEMA", `plan payload ${field} must be sorted and unique by skill_ref`);
+  const seen = new Set<string>();
+  for (const entry of [
+    ...verified.payload.added_skills,
+    ...verified.payload.removed_skills,
+    ...verified.payload.changed_skills,
+  ]) {
+    if (seen.has(entry.skill_ref)) throw new HubError("E_PLAN_DIGEST", `plan lists ${entry.skill_ref} more than once`);
+    seen.add(entry.skill_ref);
   }
-  return refs;
-}
+  const current = namespaceVersions(currentSkills, namespace);
+  const prospective = namespaceVersions(prospectiveSkills, namespace);
+  const derivedAdded: { skillId: string; versionHash: string }[] = [];
+  const derivedRemoved: { skillId: string; versionHash: string }[] = [];
+  const derivedChanged: { skillId: string; oldVersion: string; newVersion: string }[] = [];
+  for (const [skillId, versionHash] of prospective) {
+    const oldVersion = current.get(skillId);
+    if (oldVersion === undefined) derivedAdded.push({ skillId, versionHash });
+    else if (oldVersion !== versionHash) derivedChanged.push({ skillId, newVersion: versionHash, oldVersion });
+  }
+  for (const [skillId, versionHash] of current) {
+    if (!prospective.has(skillId)) derivedRemoved.push({ skillId, versionHash });
+  }
+  const bySkillId = (left: { skillId: string }, right: { skillId: string }): number => (left.skillId < right.skillId ? -1 : left.skillId > right.skillId ? 1 : 0);
+  derivedAdded.sort(bySkillId);
+  derivedRemoved.sort(bySkillId);
+  derivedChanged.sort(bySkillId);
 
-function requireChangedSkills(value: unknown): void {
-  const list = requirePlanList(value, "changed_skills");
-  const refs: string[] = [];
-  for (const [index, entry] of list.entries()) {
-    if (!isPlainObject(entry)) throw new HubError("E_PLAN_SCHEMA", `plan payload changed_skills[${index}] must be an object`);
-    requireExactKeys(entry, CHANGED_SKILL_KEYS, `plan payload changed_skills[${index}]`);
-    refs.push(requireSkillRef(entry["skill_ref"], `payload changed_skills[${index}].skill_ref`));
-    for (const version of ["old_version", "new_version"] as const) {
-      if (typeof entry[version] !== "string" || !SHA256_RE.test(entry[version])) {
-        throw new HubError("E_PLAN_SCHEMA", `plan payload changed_skills[${index}].${version} must match sha256:<64hex>`);
-      }
-    }
-    for (const flag of ["raw_changed", "canonical_changed"] as const) {
-      if (typeof entry[flag] !== "boolean") {
-        throw new HubError("E_PLAN_SCHEMA", `plan payload changed_skills[${index}].${flag} must be boolean`);
-      }
+  assertSortedPairSet(verified.payload.added_skills, derivedAdded, "added_skills");
+  for (let index = 0; index < derivedAdded.length; index += 1) {
+    if (verified.payload.added_skills[index]?.version_hash !== derivedAdded[index]?.versionHash) {
+      throw new HubError("E_PLAN_DIGEST", `plan added_skills hash for ${derivedAdded[index]?.skillId ?? ""} does not match the measured bytes`);
     }
   }
-  try {
-    assertSortedUnique(refs, "plan payload changed_skills skill_ref");
-  } catch {
-    throw new HubError("E_PLAN_SCHEMA", "plan payload changed_skills must be sorted and unique by skill_ref");
-  }
-}
-
-function verifyPlanShape(plan: UpdatePlanDocument): VerifiedPlan {
-  const doc = plan as unknown;
-  if (!isPlainObject(doc)) {
-    throw new HubError("E_PLAN_SCHEMA", "plan must be an object");
-  }
-  if (doc["object_type"] !== "ega.update-plan" || doc["schema_version"] !== 1) {
-    throw new HubError("E_PLAN_SCHEMA", "plan must be an ega.update-plan schema_version 1");
-  }
-  const verified = verifyEnvelope(doc);
-  if (!verified.ok) {
-    throw new HubError(
-      verified.code === "E_ARTIFACT_DIGEST" ? "E_PLAN_DIGEST" : "E_PLAN_SCHEMA",
-      `plan envelope invalid: ${verified.message}`,
-    );
-  }
-  rejectPlanNulls(doc, "plan");
-  rejectMutablePlanRefs(doc["payload"], "plan.payload");
-  const payload = doc["payload"];
-  if (!isPlainObject(payload)) {
-    throw new HubError("E_PLAN_SCHEMA", "plan payload must be an object");
-  }
-  requireExactKeys(payload, PLAN_KEYS, "plan payload");
-  const text = (field: string): string => {
-    if (typeof payload[field] !== "string") {
-      throw new HubError("E_PLAN_SCHEMA", `plan payload ${field} must be a string`);
-    }
-    return payload[field] as string;
-  };
-  const targetCommit = text("target_commit");
-  const sourceId = text("source_id");
-  assertSourceId(sourceId, "plan payload source_id", "E_PLAN_SCHEMA");
-  if (!COMMIT_RE.test(targetCommit)) {
-    throw new HubError("E_PLAN_COMMIT", "plan target_commit must be 40 lowercase hex");
-  }
-  const expected = payload["expected_old"];
-  if (!isPlainObject(expected)) {
-    throw new HubError("E_PLAN_SCHEMA", "plan payload expected_old must be an object");
-  }
-  requireExactKeys(expected, EXPECTED_OLD_KEYS, "plan payload expected_old");
-  if (typeof expected["resolved_commit"] !== "string" || !COMMIT_RE.test(expected["resolved_commit"] as string)) {
-    throw new HubError("E_PLAN_COMMIT", "plan expected_old.resolved_commit must be 40 lowercase hex");
-  }
-  if (typeof expected["selected_skill_tree_digest"] !== "string" || !SHA256_RE.test(expected["selected_skill_tree_digest"] as string)) {
-    throw new HubError("E_PLAN_SCHEMA", "plan expected_old.selected_skill_tree_digest must match sha256:<64hex>");
-  }
-  for (const field of ["new_selected_tree_digest", "new_vendored_snapshot_digest"] as const) {
-    if (typeof payload[field] !== "string" || !SHA256_RE.test(payload[field] as string)) {
-      throw new HubError("E_PLAN_SCHEMA", `plan payload ${field} must match sha256:<64hex>`);
+  assertSortedPairSet(verified.payload.removed_skills, derivedRemoved, "removed_skills");
+  for (let index = 0; index < derivedRemoved.length; index += 1) {
+    if (verified.payload.removed_skills[index]?.version_hash !== derivedRemoved[index]?.versionHash) {
+      throw new HubError("E_PLAN_DIGEST", `plan removed_skills must carry the exact current hash of ${derivedRemoved[index]?.skillId ?? ""}`);
     }
   }
-  if (payload["extraction_contract"] !== 1) {
-    throw new HubError("E_PLAN_SCHEMA", "plan extraction_contract must be 1 (this binary understands contract v1 only)");
+  const canonicalChanged = verified.payload.changed_skills.filter((entry) => entry.old_version !== entry.new_version);
+  assertSortedPairSet(canonicalChanged, derivedChanged, "changed_skills");
+  for (let index = 0; index < derivedChanged.length; index += 1) {
+    const declared = canonicalChanged[index];
+    const measured = derivedChanged[index];
+    if (declared?.old_version !== measured?.oldVersion || declared?.new_version !== measured?.newVersion) {
+      throw new HubError("E_PLAN_DIGEST", `plan changed_skills old/new versions for ${measured?.skillId ?? ""} do not match the measured bytes`);
+    }
   }
-  if (typeof payload["source_config_digest"] !== "string" || !SHA256_RE.test(payload["source_config_digest"] as string)) {
-    throw new HubError("E_PLAN_SCHEMA", "plan source_config_digest must match sha256:<64hex>");
+  for (const entry of verified.payload.changed_skills) {
+    if (entry.old_version !== entry.new_version) continue;
+    // A raw-only declaration is a report, not a byte approval. It is truthful
+    // only when both builds contain that exact unchanged version.
+    if (current.get(entry.skill_ref) !== entry.old_version || prospective.get(entry.skill_ref) !== entry.new_version) {
+      throw new HubError("E_PLAN_DIGEST", `plan raw-only change for ${entry.skill_ref} is not an unchanged skill in both states`);
+    }
   }
-  requireSkillEntries(payload["added_skills"], "added_skills");
-  requireSkillEntries(payload["removed_skills"], "removed_skills");
-  requireChangedSkills(payload["changed_skills"]);
-  requireSortedPlanStrings(payload["unselected_new_skills"], "unselected_new_skills");
-  requireSortedPlanStrings(payload["provenance_changes"], "provenance_changes");
-  return {
-    expectedCommit: expected["resolved_commit"] as string,
-    expectedTreeDigest: expected["selected_skill_tree_digest"] as string,
-    newSnapshotDigest: payload["new_vendored_snapshot_digest"] as string,
-    newTreeDigest: payload["new_selected_tree_digest"] as string,
-    sourceConfigDigest: payload["source_config_digest"] as string,
-    sourceId,
-    targetCommit,
-  };
 }
 
 export async function applyUpdatePlan(input: ApplyInput): Promise<{ record: SourceLockRecord }> {
+  // Low-level, reviewed primitive. Production callers (CLI `hub update`) pass
+  // `approvalCheck`; a caller without it is trusted library code, and E2
+  // preflight still gates any publication of the resulting Hub.
   const { hubDir, plan, stageDir: suppliedStageDir, prepareStage, sourceConfig } = input;
   if (suppliedStageDir === undefined && prepareStage === undefined) {
     throw new HubError("E_PLAN_SCHEMA", "apply requires a staged tree or locked stage preparation");
   }
   // The caller-supplied plan is untrusted. Parse and verify its complete
   // immutable schema before acquiring the mutation lock or entering recovery.
-  const verified = verifyPlanShape(plan);
+  const verified = verifiedUpdatePlan(plan);
   const lock = acquireHubLock(hubDir);
   let ownedStageDir: string | undefined;
   try {
@@ -398,6 +348,9 @@ export async function applyUpdatePlan(input: ApplyInput): Promise<{ record: Sour
     // lock as the update itself. Contract B still requires stage -> PREPARED.
     recoverIfNeededLocked(hubDir);
     requireCleanJournal(hubDir);
+    // The reviewed production path supplies its approval gate here: after a
+    // pending recovery has been repaired, before any staging or mutation.
+    input.approvalCheck?.();
     const lockFile = join(hubDir, "sources.lock.yaml");
     let lockText: string;
     try {
@@ -416,13 +369,16 @@ export async function applyUpdatePlan(input: ApplyInput): Promise<{ record: Sour
     ) {
       throw new HubError("E_PLAN_STALE", "plan expected_old no longer matches adopted state");
     }
-    // Contract B section 5: the plan binds the exact adopted configuration.
-    // A plan built for different sources.yaml intent (roots, provenance,
-    // ref) is not stale — it is a foreign plan and must be refused.
-    if (current.source_config_digest !== verified.sourceConfigDigest) {
-      if (sourceConfig === undefined || sourceConfigDigest(sourceConfig) !== verified.sourceConfigDigest) {
-        throw new HubError("E_LOCK_MISMATCH", "plan source_config_digest does not match adopted configuration or current source intent");
+    // Contract B section 5: the plan binds the exact configuration apply uses.
+    // The CLI always supplies the current sources.yaml intent; a plan built for
+    // different intent is foreign and must be refused. Without a supplied
+    // intent the adopted lock reconstruction must match instead.
+    if (sourceConfig !== undefined) {
+      if (sourceConfigDigest(sourceConfig) !== verified.sourceConfigDigest) {
+        throw new HubError("E_LOCK_MISMATCH", "plan source_config_digest does not match the supplied source configuration");
       }
+    } else if (current.source_config_digest !== verified.sourceConfigDigest) {
+      throw new HubError("E_LOCK_MISMATCH", "plan source_config_digest does not match adopted configuration");
     }
     const effectiveConfig = sourceConfig ?? {
       type: "git",
@@ -432,6 +388,40 @@ export async function applyUpdatePlan(input: ApplyInput): Promise<{ record: Sour
       selection: current.selection,
       provenanceFiles: current.provenance_files,
     };
+    if (effectiveConfig.namespace !== current.namespace) {
+      throw new HubError("E_LOCK_MISMATCH", "update plan cannot change an adopted source namespace");
+    }
+    // A pure discovery/commit-only plan changes nothing material. It is not a
+    // reviewable transition and must fail closed rather than churn a release.
+    const declaredChanges = verified.payload.added_skills.length
+      + verified.payload.changed_skills.length
+      + verified.payload.removed_skills.length
+      + verified.payload.provenance_changes.length;
+    if (
+      declaredChanges === 0 &&
+      verified.newTreeDigest === current.selected_skill_tree_digest &&
+      verified.newSnapshotDigest === current.vendored_snapshot_digest
+    ) {
+      throw new HubError("E_PLAN_NOOP", "plan targets the adopted state with no material change");
+    }
+    // The live adopted tree must still match the plan's expected identity
+    // before we measure anything, so a modified tree fails E_PLAN_STALE rather
+    // than surfacing as an unrelated build error.
+    const liveTree = adoptedSourcePath(hubDir, verified.sourceId);
+    if (!existsSync(liveTree)) {
+      throw new HubError("E_LOCK_MISMATCH", `adopted tree missing for ${verified.sourceId}`);
+    }
+    const liveIdentityBefore = digestStagedTree(liveTree, current.selection.roots);
+    if (
+      liveIdentityBefore.treeDigest !== verified.expectedTreeDigest ||
+      liveIdentityBefore.snapshotDigest !== current.vendored_snapshot_digest
+    ) {
+      throw new HubError("E_PLAN_STALE", "adopted tree no longer matches the plan's expected state");
+    }
+    // Current measured identity, reconstructed from the adopted lock so a
+    // pending sources.yaml intent change does not make it unbuildable. The
+    // prospective build below is compared against it as an exact transition.
+    const currentBuild = await buildHubView(hubDir, sourcesTextFromLock(adopted), lockText);
     let stageDir = suppliedStageDir;
     if (stageDir === undefined && prepareStage !== undefined) {
       ownedStageDir = mkdtempSync(join(tmpdir(), "ega-hub-apply-stage-"));
@@ -456,10 +446,6 @@ export async function applyUpdatePlan(input: ApplyInput): Promise<{ record: Sour
     if (existsSync(staging) || existsSync(backup) || readJournal(hubDir)) {
       throw new HubError("E_LOCK_MISMATCH", "hub destination not clean (staging/backup/journal remnants)");
     }
-    const liveTree = adoptedSourcePath(hubDir, verified.sourceId);
-    if (!existsSync(liveTree)) {
-      throw new HubError("E_LOCK_MISMATCH", `adopted tree missing for ${verified.sourceId}`);
-    }
     const record: SourceLockRecord = {
       source_config_digest: verified.sourceConfigDigest,
       repository: effectiveConfig.repository,
@@ -480,7 +466,8 @@ export async function applyUpdatePlan(input: ApplyInput): Promise<{ record: Sour
     // Validate the complete candidate Hub before opening the journal. The
     // real adopted tree and lock remain untouched if any global invariant
     // fails, including duplicate IDs or malformed imported skills.
-    await validateProspectiveHub(hubDir, verified.sourceId, stageDir, newLockText);
+    const prospective = await buildHubView(hubDir, readFileSync(join(hubDir, "sources.yaml"), "utf8"), newLockText, { sourceId: verified.sourceId, stageDir });
+    verifyPlanTransition(verified, current.namespace, currentBuild.skills, prospective.skills);
     // Contract B §5/§7 freshness: the early check bound the plan to the lock
     // record; here, under the mutation lock and immediately before any
     // mutation, recompute the live adopted identities and re-check the
