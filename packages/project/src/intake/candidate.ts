@@ -10,11 +10,24 @@ import { createEnvelope, hashBytes, verifyEnvelope, type ArtifactEnvelope } from
 import { parseCanonicalSkillId, prepareSkillRoot } from "@ega-skills/registry";
 import { HubError } from "../hub/errors.js";
 import { SHA256_RE, assertRelativePosix } from "../hub/guards.js";
+import { parseHubYaml, verifyHubCoverage } from "../hub/hub-config.js";
+import { requireReadableJournal } from "../hub/journal.js";
+import { adoptedSourcePath } from "../hub/paths.js";
+import { digestStagedTree } from "../hub/quarantine.js";
+import { parseSourcesYaml, sourceConfigDigest, type SourcesConfig } from "../hub/sources-config.js";
+import { parseSourcesLockYaml, type SourcesLock } from "../hub/sources-lock.js";
+import { verifiedUpdatePlan } from "../hub/update-plan.js";
+import type { UpdatePlanDocument } from "../hub/planning.js";
 import { readHubIntakeState, verifyAdoptionPlan, verifyAdoptionStage, type AdoptionPlanDocument } from "./adoption-plan.js";
 import { verifyDerivationProposal, type DerivationProposalDocument } from "./derivation.js";
 
 export const OWNED_DERIVATIVE_CANDIDATE_OBJECT_TYPE = "ega.owned-derivative-candidate" as const;
 export const OWNED_DERIVATIVE_CANDIDATE_SCHEMA_VERSION = 1 as const;
+
+/** One reviewable entry either approves produced bytes (VERSION) or authorizes
+ *  the deletion of an exactly identified old version (REMOVAL). Removals never
+ *  fabricate a new version hash. */
+export type IntakeApprovalKind = "VERSION" | "REMOVAL";
 
 export interface OwnedDerivativeProvenanceFile {
   readonly path: string;
@@ -60,14 +73,14 @@ export type OwnedDerivativeCandidateDocument = ArtifactEnvelope & {
   readonly payload: OwnedDerivativeCandidatePayload;
 };
 
-export type IntakeCandidateDocument = AdoptionPlanDocument | OwnedDerivativeCandidateDocument;
+export type IntakeCandidateDocument = AdoptionPlanDocument | OwnedDerivativeCandidateDocument | UpdatePlanDocument;
 
 export interface VerifiedCandidateView {
   readonly document: IntakeCandidateDocument;
   readonly digest: string;
-  readonly kind: "SOURCE_ADOPTION" | "OWNED_DERIVATIVE";
+  readonly kind: "SOURCE_UPDATE" | "SOURCE_ADOPTION" | "OWNED_DERIVATIVE";
   readonly baseline_digest: string;
-  readonly entries: readonly { readonly skill_id: string; readonly version_hash: string }[];
+  readonly entries: readonly { readonly skill_id: string; readonly version_hash: string; readonly approval_kind: IntakeApprovalKind }[];
   readonly derivative_stage_root?: string;
 }
 
@@ -256,12 +269,108 @@ export function writeOwnedDerivativeCandidate(hubDir: string, candidate: OwnedDe
   return path;
 }
 
+function readUpdatePlanHubContracts(hubDir: string): { readonly config: SourcesConfig; readonly lock: SourcesLock; readonly lockText: string } {
+  for (const file of ["hub.yaml", "sources.yaml", "sources.lock.yaml"]) {
+    if (!existsSync(join(hubDir, file))) throw new HubError("E_LOCK_MISMATCH", `update plan review requires ${file}`);
+  }
+  // A Hub with an incomplete mutation cannot be reviewed against.
+  requireReadableJournal(hubDir);
+  const hub = parseHubYaml(readFileSync(join(hubDir, "hub.yaml"), "utf8"));
+  const config = parseSourcesYaml(readFileSync(join(hubDir, "sources.yaml"), "utf8"));
+  const lockText = readFileSync(join(hubDir, "sources.lock.yaml"), "utf8");
+  const lock = parseSourcesLockYaml(lockText);
+  // Sources and Hub coverage must agree. A deliberate selection change is
+  // still a coherent contract; an incoherent Hub is not reviewable.
+  verifyHubCoverage(hub, config);
+  return { config, lock, lockText };
+}
+
+/**
+ * Verify a Contract B `ega.update-plan` against the currently adopted Hub.
+ *
+ * The plan digest binds the exact proposed transition. This adapter binds
+ * that proposal to the live lock, the live selected-tree bytes and the current
+ * source intent, then projects one review entry per added, changed or removed
+ * skill. Removals carry the OLD hash only; nothing here invents a version.
+ */
+export function verifyUpdatePlanCandidate(value: unknown, hubPath: string): VerifiedCandidateView {
+  const hubDir = resolve(hubPath);
+  const verified = verifiedUpdatePlan(value);
+  const { payload } = verified;
+  const { config, lock, lockText } = readUpdatePlanHubContracts(hubDir);
+  const record = lock.sources[verified.sourceId];
+  if (record === undefined) throw new HubError("E_LOCK_MISMATCH", `update plan source ${verified.sourceId} is not adopted`);
+  const configured = config.sources[verified.sourceId];
+  if (configured === undefined) throw new HubError("E_LOCK_MISMATCH", `update plan source ${verified.sourceId} is not configured`);
+  if (configured.namespace !== record.namespace) {
+    throw new HubError("E_LOCK_MISMATCH", "update plan review cannot change an adopted source namespace");
+  }
+  // The adopted tree must still be exactly what the lock claims; otherwise the
+  // plan's expected_old identity has no trustworthy referent.
+  const treeDir = adoptedSourcePath(hubDir, verified.sourceId);
+  if (!existsSync(treeDir)) throw new HubError("E_LOCK_MISMATCH", `adopted tree missing for ${verified.sourceId}`);
+  const fresh = digestStagedTree(treeDir, record.selection.roots);
+  if (fresh.treeDigest !== record.selected_skill_tree_digest || fresh.snapshotDigest !== record.vendored_snapshot_digest) {
+    throw new HubError("E_TREE_DIGEST", `adopted tree for ${verified.sourceId} no longer matches its lock identity`);
+  }
+  if (payload.expected_old.resolved_commit !== record.resolved_commit || payload.expected_old.selected_skill_tree_digest !== record.selected_skill_tree_digest) {
+    throw new HubError("E_PLAN_STALE", "plan expected_old no longer matches adopted state");
+  }
+  // Mirror apply: the plan binds the adopted configuration or the current
+  // sources.yaml intent for the same source. Anything else is a foreign plan.
+  const currentConfigDigest = sourceConfigDigest(configured);
+  if (payload.source_config_digest !== record.source_config_digest && payload.source_config_digest !== currentConfigDigest) {
+    throw new HubError("E_LOCK_MISMATCH", "plan source_config_digest does not match adopted configuration or current source intent");
+  }
+  const changeCount = payload.added_skills.length + payload.changed_skills.length + payload.removed_skills.length + payload.provenance_changes.length;
+  if (
+    payload.target_commit === payload.expected_old.resolved_commit &&
+    payload.new_selected_tree_digest === payload.expected_old.selected_skill_tree_digest &&
+    changeCount === 0
+  ) {
+    throw new HubError("E_PLAN_NOOP", "plan target equals adopted state with zero changes");
+  }
+  const entries: { skill_id: string; version_hash: string; approval_kind: IntakeApprovalKind }[] = [];
+  const seen = new Set<string>();
+  const canonicalRef = (ref: string): { namespace: string; name: string } => {
+    try {
+      return parseCanonicalSkillId(ref);
+    } catch (error) {
+      fail(`plan skill_ref ${ref} is not a canonical Skill ID: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const claim = (ref: string, versionHash: string, approvalKind: IntakeApprovalKind): void => {
+    const parsed = canonicalRef(ref);
+    if (parsed.namespace !== record.namespace) {
+      throw new HubError("E_PLAN_SCHEMA", `plan skill_ref ${ref} is outside the adopted namespace ${record.namespace}`);
+    }
+    if (seen.has(ref)) throw new HubError("E_PLAN_SCHEMA", `plan lists ${ref} more than once across added, changed and removed skills`);
+    seen.add(ref);
+    entries.push({ approval_kind: approvalKind, skill_id: ref, version_hash: versionHash });
+  };
+  for (const entry of payload.added_skills) claim(entry.skill_ref, entry.version_hash, "VERSION");
+  for (const entry of payload.changed_skills) claim(entry.skill_ref, entry.new_version, "VERSION");
+  for (const entry of payload.removed_skills) claim(entry.skill_ref, entry.version_hash, "REMOVAL");
+  if (entries.length === 0) fail("update plan has no reviewable skill changes");
+  entries.sort((left, right) => left.skill_id.localeCompare(right.skill_id));
+  return {
+    // The lock bytes are the exact adopted identity this plan was verified
+    // against; update-plan staleness is enforced through expected_old above.
+    baseline_digest: hashBytes(new TextEncoder().encode(lockText)),
+    digest: verified.document.digest,
+    document: verified.document,
+    entries,
+    kind: "SOURCE_UPDATE",
+  };
+}
+
 export function readReviewableCandidate(value: unknown, hubDir: string): VerifiedCandidateView {
   if (record(value) && value.object_type === "ega.adoption-plan") {
     const plan = verifyAdoptionPlan(value);
     verifyAdoptionStage(hubDir, plan);
-    return { baseline_digest: plan.payload.hub.baseline_digest, digest: plan.digest, document: plan, entries: plan.payload.candidates.map((entry) => ({ skill_id: entry.skill_id, version_hash: entry.version_hash })), kind: "SOURCE_ADOPTION" };
+    return { baseline_digest: plan.payload.hub.baseline_digest, digest: plan.digest, document: plan, entries: plan.payload.candidates.map((entry) => ({ skill_id: entry.skill_id, version_hash: entry.version_hash, approval_kind: "VERSION" })), kind: "SOURCE_ADOPTION" };
   }
+  if (record(value) && value.object_type === "ega.update-plan") return verifyUpdatePlanCandidate(value, hubDir);
   const candidate = verifyOwnedDerivativeCandidate(value);
   const stageRoot = candidateStageRoot(hubDir, candidate.payload.derivation_proposal_digest);
   const proposal = readProposal(stageRoot, candidate.payload.derivation_proposal_digest);
@@ -280,7 +389,7 @@ export function readReviewableCandidate(value: unknown, hubDir: string): Verifie
     const staged = join(stageRoot, "provenance", ...file.path.split("/"));
     if (!existsSync(staged) || hashBytes(readFileSync(staged)) !== file.digest) fail(`derived candidate provenance is invalid: ${file.path}`);
   }
-  return { baseline_digest: candidate.payload.baseline_digest, derivative_stage_root: stageRoot, digest: candidate.digest, document: candidate, entries: [{ skill_id: candidate.payload.target.skill_id, version_hash: candidate.payload.target.version_hash }], kind: "OWNED_DERIVATIVE" };
+  return { baseline_digest: candidate.payload.baseline_digest, derivative_stage_root: stageRoot, digest: candidate.digest, document: candidate, entries: [{ approval_kind: "VERSION", skill_id: candidate.payload.target.skill_id, version_hash: candidate.payload.target.version_hash }], kind: "OWNED_DERIVATIVE" };
 }
 
 /** Recompute the canonical prepared identity from the immutable derivative stage. */
@@ -307,6 +416,7 @@ export function resolveCandidateDocument(reference: string, hubDir: string): Int
     const directStagePaths = [
       join(stagingRoot, stageName(reference), "owned-adoption-candidate.json"),
       join(stagingRoot, stageName(reference), "adoption-plan.json"),
+      join(stagingRoot, stageName(reference), "update-plan.json"),
     ];
     path = directStagePaths.find((entry) => existsSync(entry));
     if (path === undefined && existsSync(stagingRoot)) {
@@ -328,5 +438,6 @@ export function resolveCandidateDocument(reference: string, hubDir: string): Int
   let value: unknown;
   try { value = JSON.parse(readFileSync(path, "utf8")); } catch { throw new HubError("E_PLAN_SCHEMA", `intake candidate is not valid JSON: ${path}`); }
   if (record(value) && value.object_type === "ega.adoption-plan") return verifyAdoptionPlan(value);
+  if (record(value) && value.object_type === "ega.update-plan") return verifiedUpdatePlan(value).document;
   return verifyOwnedDerivativeCandidate(value);
 }

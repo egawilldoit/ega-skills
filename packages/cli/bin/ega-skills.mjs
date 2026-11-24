@@ -33,7 +33,7 @@ function printHelp() {
       "  ega-skills hub intake plan <repository-or-folder> --namespace <namespace> --source-id <id> --commit <sha> --root <path> --output <plan.json>",
       "  ega-skills hub intake stage --plan <plan.json> [<hub-dir>]",
       "  ega-skills hub intake apply (--plan <plan.json>|--candidate <candidate.json|digest>) [<hub-dir>]",
-      "  ega-skills hub intake review --candidate <plan.json|digest> --decision <approve|reject> (--expected-revision <N>|--expected-revisions <json-file>) [<hub-dir>]",
+      "  ega-skills hub intake review --candidate <plan.json|digest> --decision <approve|reject> (--expected-revision <N>|--expected-revisions <json-file>) [--authorize-removals] [<hub-dir>]",
       "  ega-skills hub intake derive --candidate <plan.json|digest> --patch <patch.json> --owned-id <namespace/name> [<hub-dir>]",
       "  ega-skills hub release preflight [<hub-dir>]",
       "  ega-skills hub release project --hub <hub-dir> --against <release.json|artifact-dir> --plan <plan.json> --policy <policy.json>",
@@ -546,13 +546,15 @@ async function main() {
         return;
       }
       if (intakeSubcommand === "review") {
-        const candidate = readFlag(intakeRest, "candidate");
-        const decision = readFlag(intakeRest, "decision");
-        const expectedRevision = readFlag(intakeRest, "expected-revision");
-        const expectedRevisionsPath = readFlag(intakeRest, "expected-revisions");
-        const actor = readFlag(intakeRest, "actor");
-        const reason = readFlag(intakeRest, "reason");
-        const positional = readHubPositionals(intakeRest, new Set(["candidate", "decision", "expected-revision", "expected-revisions", "actor", "reason"]));
+        const authorizeRemovals = intakeRest.includes("--authorize-removals");
+        const reviewRest = intakeRest.filter((token) => token !== "--authorize-removals");
+        const candidate = readFlag(reviewRest, "candidate");
+        const decision = readFlag(reviewRest, "decision");
+        const expectedRevision = readFlag(reviewRest, "expected-revision");
+        const expectedRevisionsPath = readFlag(reviewRest, "expected-revisions");
+        const actor = readFlag(reviewRest, "actor");
+        const reason = readFlag(reviewRest, "reason");
+        const positional = readHubPositionals(reviewRest, new Set(["candidate", "decision", "expected-revision", "expected-revisions", "actor", "reason"]));
         if (candidate === undefined) fail("Missing required --candidate <plan.json|digest>.");
         if (decision !== "approve" && decision !== "reject") fail("Missing required --decision <approve|reject>.");
         if ((expectedRevision === undefined) === (expectedRevisionsPath === undefined)) fail("Provide exactly one of --expected-revision <N> or --expected-revisions <json-file>.");
@@ -560,7 +562,7 @@ async function main() {
         if (positional.length > 1) fail(`Unknown command or option: ${positional[1]}`);
         try {
           const expectedRevisions = expectedRevisionsPath === undefined ? undefined : JSON.parse(readFileSync(expectedRevisionsPath, "utf8"));
-          const result = runHubIntakeReview({ actor, candidate, decision: decision === "approve" ? "APPROVED" : "REJECTED", ...(expectedRevision === undefined ? {} : { expectedRevision: Number(expectedRevision) }), ...(expectedRevisions === undefined ? {} : { expectedRevisions }), hub: positional[0] ?? ".", reason });
+          const result = runHubIntakeReview({ actor, authorizeRemovals, candidate, decision: decision === "approve" ? "APPROVED" : "REJECTED", ...(expectedRevision === undefined ? {} : { expectedRevision: Number(expectedRevision) }), ...(expectedRevisions === undefined ? {} : { expectedRevisions }), hub: positional[0] ?? ".", reason });
           process.stdout.write(`${JSON.stringify(result)}\n`);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);

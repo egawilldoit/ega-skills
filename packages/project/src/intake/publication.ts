@@ -8,7 +8,7 @@
 import { canonicalizeJson, createEnvelope, hashBytes, verifyEnvelope, type ArtifactEnvelope } from "@ega-skills/hashing";
 import { buildHub, type HubBuildResult } from "../hub/builder.js";
 import { HubError } from "../hub/errors.js";
-import { latestReviews, type ReviewRecordDocument } from "./review-store.js";
+import { versionReviewHistory, type ReviewRecordDocument } from "./review-store.js";
 
 export const PUBLICATION_OBJECT_TYPE = "ega.publication-preflight" as const;
 export const PUBLICATION_SCHEMA_VERSION = 2 as const;
@@ -84,40 +84,50 @@ function sortedSkills(build: HubBuildResult): HubBuildResult["skills"] {
 /** Build the exact current catalog and check every entry against review CAS state. */
 export async function preflightPublication(hubDir: string, suppliedBuild?: HubBuildResult): Promise<PublicationPreflightDocument> {
   const build = suppliedBuild ?? await buildHub(hubDir);
-  const latest = latestReviews(hubDir);
+  const history = versionReviewHistory(hubDir);
   const skills = sortedSkills(build);
   const skillVersions: Record<string, string> = {};
   const reviews: PublicationReview[] = [];
   const blockers: PublicationBlocker[] = [];
   for (const skill of skills) {
     skillVersions[skill.skillId] = skill.versionHash;
-    const review = latest.get(skill.skillId);
-    if (review !== undefined) reviews.push(reviewProjection(review));
-    if (review === undefined) {
+    const records = history.get(skill.skillId) ?? [];
+    const exact = records.filter((record) => record.payload.version_hash === skill.versionHash);
+    const approved = exact[exact.length - 1];
+    if (approved !== undefined) {
+      // An approval for exactly these bytes stays valid even when a newer
+      // decision exists for a different version of the same skill.
+      reviews.push(reviewProjection(approved));
+      if (approved.payload.decision !== "APPROVED") {
+        blockers.push({
+          approved_version_hash: approved.payload.version_hash,
+          code: "REJECTED",
+          expected_version_hash: skill.versionHash,
+          review_digest: approved.digest,
+          skill_id: skill.skillId,
+        });
+      }
+      continue;
+    }
+    const latest = records[records.length - 1];
+    if (latest !== undefined) {
+      reviews.push(reviewProjection(latest));
       blockers.push({
-        approved_version_hash: null,
-        code: "MISSING_APPROVAL",
-        expected_version_hash: skill.versionHash,
-        review_digest: null,
-        skill_id: skill.skillId,
-      });
-    } else if (review.payload.version_hash !== skill.versionHash || review.payload.candidate_digest.length === 0) {
-      blockers.push({
-        approved_version_hash: review.payload.version_hash,
+        approved_version_hash: latest.payload.version_hash,
         code: "STALE_APPROVAL",
         expected_version_hash: skill.versionHash,
-        review_digest: review.digest,
+        review_digest: latest.digest,
         skill_id: skill.skillId,
       });
-    } else if (review.payload.decision !== "APPROVED") {
-      blockers.push({
-        approved_version_hash: review.payload.version_hash,
-        code: "REJECTED",
-        expected_version_hash: skill.versionHash,
-        review_digest: review.digest,
-        skill_id: skill.skillId,
-      });
+      continue;
     }
+    blockers.push({
+      approved_version_hash: null,
+      code: "MISSING_APPROVAL",
+      expected_version_hash: skill.versionHash,
+      review_digest: null,
+      skill_id: skill.skillId,
+    });
   }
   const payload: PublicationPreflightPayload = {
     approval_set_digest: approvalSetDigest(reviews),

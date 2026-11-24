@@ -15,12 +15,12 @@ import { acquireHubLock } from "../hub/apply.js";
 import { requireReadableJournal, writeFileAtomic } from "../hub/journal.js";
 import { SHA256_RE } from "../hub/guards.js";
 import { readHubIntakeState, verifyAdoptionPlan, type AdoptionCandidate } from "./adoption-plan.js";
-import { readReviewableCandidate, type IntakeCandidateDocument } from "./candidate.js";
+import { readReviewableCandidate, type IntakeApprovalKind, type IntakeCandidateDocument } from "./candidate.js";
 
 export const REVIEW_OBJECT_TYPE = "ega.intake-review" as const;
-export const REVIEW_SCHEMA_VERSION = 1 as const;
+export const REVIEW_SCHEMA_VERSION = 2 as const;
 export const REVIEW_BATCH_OBJECT_TYPE = "ega.intake-review-batch" as const;
-export const REVIEW_BATCH_SCHEMA_VERSION = 1 as const;
+export const REVIEW_BATCH_SCHEMA_VERSION = 2 as const;
 
 export type ReviewDecision = "APPROVED" | "REJECTED";
 
@@ -28,6 +28,9 @@ export interface ReviewRecordPayload {
   readonly candidate_digest: string;
   readonly skill_id: string;
   readonly version_hash: string;
+  /** VERSION approves produced bytes; REMOVAL authorizes an old identity's
+   *  deletion. v1 records are read as VERSION. */
+  readonly approval_kind: IntakeApprovalKind;
   readonly decision: ReviewDecision;
   readonly revision: number;
   readonly previous_review_digest: string | null;
@@ -37,7 +40,7 @@ export interface ReviewRecordPayload {
 
 export type ReviewRecordDocument = ArtifactEnvelope & {
   readonly object_type: "ega.intake-review";
-  readonly schema_version: 1;
+  readonly schema_version: 1 | 2;
   readonly payload: ReviewRecordPayload;
 };
 
@@ -50,6 +53,7 @@ export interface ReviewWriteResult {
 export interface ReviewBatchDecision {
   readonly skill_id: string;
   readonly version_hash: string;
+  readonly approval_kind: IntakeApprovalKind;
   readonly expected_revision: number;
   readonly revision: number;
   readonly previous_review_digest: string | null;
@@ -66,13 +70,13 @@ export interface ReviewBatchPayload {
 
 export type ReviewBatchDocument = ArtifactEnvelope & {
   readonly object_type: typeof REVIEW_BATCH_OBJECT_TYPE;
-  readonly schema_version: typeof REVIEW_BATCH_SCHEMA_VERSION;
+  readonly schema_version: 1 | 2;
   readonly payload: ReviewBatchPayload;
 };
 
 interface ReviewCandidate {
   readonly candidate_digest: string;
-  readonly candidate: { readonly skill_id: string; readonly version_hash: string };
+  readonly candidate: { readonly skill_id: string; readonly version_hash: string; readonly approval_kind: IntakeApprovalKind };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -120,19 +124,28 @@ function readJson(path: string): unknown {
   }
 }
 
+function approvalKind(value: unknown, path: string): IntakeApprovalKind {
+  if (value !== "VERSION" && value !== "REMOVAL") fail(`${path} approval_kind is invalid`);
+  return value;
+}
+
 function verifyReview(value: unknown, path: string): ReviewRecordDocument {
   const envelope = verifyEnvelope(value);
-  if (!envelope.ok || !isRecord(value) || value.object_type !== REVIEW_OBJECT_TYPE || value.schema_version !== REVIEW_SCHEMA_VERSION) {
+  const schema = isRecord(value) ? value.schema_version : undefined;
+  if (!envelope.ok || !isRecord(value) || value.object_type !== REVIEW_OBJECT_TYPE || (schema !== 1 && schema !== 2)) {
     fail(`${path} has an invalid review envelope: ${envelope.ok ? "unexpected type or schema" : envelope.message}`);
   }
   const payload = value.payload;
-  if (!isRecord(payload) || !exactKeys(payload, ["candidate_digest", "skill_id", "version_hash", "decision", "revision", "previous_review_digest", "actor", "reason"])) {
+  const baseKeys = ["candidate_digest", "skill_id", "version_hash", "decision", "revision", "previous_review_digest", "actor", "reason"] as const;
+  const expectedKeys = schema === 2 ? [...baseKeys, "approval_kind"] : [...baseKeys];
+  if (!isRecord(payload) || !exactKeys(payload, expectedKeys)) {
     fail(`${path} has invalid review fields`);
   }
   if (typeof payload.candidate_digest !== "string" || !SHA256_RE.test(payload.candidate_digest)) fail(`${path} candidate_digest is invalid`);
   if (typeof payload.skill_id !== "string") fail(`${path} skill_id is invalid`);
   skillParts(payload.skill_id);
   if (typeof payload.version_hash !== "string" || !SHA256_RE.test(payload.version_hash)) fail(`${path} version_hash is invalid`);
+  const kind: IntakeApprovalKind = schema === 2 ? approvalKind(payload.approval_kind, path) : "VERSION";
   if (payload.decision !== "APPROVED" && payload.decision !== "REJECTED") fail(`${path} decision is invalid`);
   if (!Number.isInteger(payload.revision) || (payload.revision as number) < 1) fail(`${path} revision is invalid`);
   if (payload.previous_review_digest !== null && (typeof payload.previous_review_digest !== "string" || !SHA256_RE.test(payload.previous_review_digest))) {
@@ -140,12 +153,18 @@ function verifyReview(value: unknown, path: string): ReviewRecordDocument {
   }
   if (typeof payload.actor !== "string" || payload.actor.length === 0 || payload.actor.length > 256) fail(`${path} actor is invalid`);
   if (typeof payload.reason !== "string" || payload.reason.length === 0 || payload.reason.length > 4096) fail(`${path} reason is invalid`);
-  return value as unknown as ReviewRecordDocument;
+  return {
+    digest: value.digest as string,
+    object_type: REVIEW_OBJECT_TYPE,
+    payload: { ...(payload as unknown as Omit<ReviewRecordPayload, "approval_kind">), approval_kind: kind },
+    schema_version: schema,
+  };
 }
 
 function verifyBatch(value: unknown, path: string): ReviewBatchDocument {
   const envelope = verifyEnvelope(value);
-  if (!envelope.ok || !isRecord(value) || value.object_type !== REVIEW_BATCH_OBJECT_TYPE || value.schema_version !== REVIEW_BATCH_SCHEMA_VERSION) {
+  const schema = isRecord(value) ? value.schema_version : undefined;
+  if (!envelope.ok || !isRecord(value) || value.object_type !== REVIEW_BATCH_OBJECT_TYPE || (schema !== 1 && schema !== 2)) {
     fail(`${path} has an invalid review batch envelope: ${envelope.ok ? "unexpected type or schema" : envelope.message}`);
   }
   const payload = value.payload;
@@ -155,9 +174,13 @@ function verifyBatch(value: unknown, path: string): ReviewBatchDocument {
   if (typeof payload.reason !== "string" || payload.reason.length === 0 || payload.reason.length > 4096) fail(`${path} reason is invalid`);
   if (typeof payload.request_id !== "string" || !SHA256_RE.test(payload.request_id)) fail(`${path} request_id is invalid`);
   if (!Array.isArray(payload.decisions) || payload.decisions.length === 0) fail(`${path} decisions must be non-empty`);
+  const decisionKeys = schema === 2
+    ? ["skill_id", "version_hash", "approval_kind", "expected_revision", "revision", "previous_review_digest", "decision"]
+    : ["skill_id", "version_hash", "expected_revision", "revision", "previous_review_digest", "decision"];
+  const decisions: ReviewBatchDecision[] = [];
   let previousSkill = "";
   for (const raw of payload.decisions) {
-    if (!isRecord(raw) || !exactKeys(raw, ["skill_id", "version_hash", "expected_revision", "revision", "previous_review_digest", "decision"])) fail(`${path} has an invalid decision entry`);
+    if (!isRecord(raw) || !exactKeys(raw, decisionKeys)) fail(`${path} has an invalid decision entry`);
     if (typeof raw.skill_id !== "string") fail(`${path} decision skill_id is invalid`);
     skillParts(raw.skill_id);
     if (raw.skill_id <= previousSkill) fail(`${path} decisions must be sorted and unique`);
@@ -167,12 +190,32 @@ function verifyBatch(value: unknown, path: string): ReviewBatchDocument {
     if (!Number.isInteger(raw.revision) || (raw.revision as number) < 1) fail(`${path} decision revision is invalid`);
     if (raw.previous_review_digest !== null && (typeof raw.previous_review_digest !== "string" || !SHA256_RE.test(raw.previous_review_digest))) fail(`${path} decision previous_review_digest is invalid`);
     if (raw.decision !== "APPROVED" && raw.decision !== "REJECTED") fail(`${path} decision decision is invalid`);
+    decisions.push({
+      approval_kind: schema === 2 ? approvalKind(raw.approval_kind, path) : "VERSION",
+      decision: raw.decision,
+      expected_revision: raw.expected_revision as number,
+      previous_review_digest: raw.previous_review_digest as string | null,
+      revision: raw.revision as number,
+      skill_id: raw.skill_id,
+      version_hash: raw.version_hash,
+    });
   }
-  return value as unknown as ReviewBatchDocument;
+  return {
+    digest: value.digest as string,
+    object_type: REVIEW_BATCH_OBJECT_TYPE,
+    payload: {
+      actor: payload.actor,
+      candidate_digest: payload.candidate_digest,
+      decisions,
+      reason: payload.reason,
+      request_id: payload.request_id,
+    },
+    schema_version: schema,
+  };
 }
 
 function projectBatch(batch: ReviewBatchDocument, decision: ReviewBatchDecision): ReviewRecordDocument {
-  const payload: ReviewRecordPayload = {
+  const entry = {
     actor: batch.payload.actor,
     candidate_digest: batch.payload.candidate_digest,
     decision: decision.decision,
@@ -182,15 +225,23 @@ function projectBatch(batch: ReviewBatchDocument, decision: ReviewBatchDecision)
     skill_id: decision.skill_id,
     version_hash: decision.version_hash,
   };
+  // A v1 batch has no approval_kind in its committed preimage; recomputing it
+  // with the v2 field would silently break every existing digest chain.
+  const identityEntry = batch.schema_version === 2 ? { ...entry, approval_kind: decision.approval_kind } : entry;
   // This is a committed projection identity, not a separately stored E1
   // envelope. Including the batch digest prevents a projection from being
   // confused with an independently authored review record.
   const identity = createEnvelope({
     object_type: "ega.intake-review-entry",
-    payload: { batch_digest: batch.digest, entry: payload },
+    payload: { batch_digest: batch.digest, entry: identityEntry },
     schema_version: 1,
   });
-  return { digest: identity.digest, object_type: REVIEW_OBJECT_TYPE, payload, schema_version: REVIEW_SCHEMA_VERSION };
+  return {
+    digest: identity.digest,
+    object_type: REVIEW_OBJECT_TYPE,
+    payload: { ...entry, approval_kind: decision.approval_kind },
+    schema_version: 2,
+  };
 }
 
 function reviewFiles(hubDir: string): string[] {
@@ -267,6 +318,45 @@ export function latestReviews(hubPath: string): ReadonlyMap<string, ReviewRecord
   return latest;
 }
 
+/** All VERSION decisions per skill, ascending by revision. Removals are audit
+ *  records and never approve produced bytes. */
+export function versionReviewHistory(hubPath: string): ReadonlyMap<string, readonly ReviewRecordDocument[]> {
+  const history = new Map<string, ReviewRecordDocument[]>();
+  for (const record of readReviewRecords(hubPath)) {
+    if (record.payload.approval_kind !== "VERSION") continue;
+    const list = history.get(record.payload.skill_id) ?? [];
+    list.push(record);
+    history.set(record.payload.skill_id, list);
+  }
+  return history;
+}
+
+/** Latest VERSION decision per skill. */
+export function latestVersionReviews(hubPath: string): ReadonlyMap<string, ReviewRecordDocument> {
+  const latest = new Map<string, ReviewRecordDocument>();
+  for (const [skillId, records] of versionReviewHistory(hubPath)) {
+    const last = records[records.length - 1];
+    if (last !== undefined) latest.set(skillId, last);
+  }
+  return latest;
+}
+
+function approvalKey(skillId: string, kind: IntakeApprovalKind): string {
+  return `${kind}\u0000${skillId}`;
+}
+
+/** Latest record per skill AND approval kind. A removal decision can never
+ *  mask or satisfy a version approval, and vice versa. */
+function latestApprovals(hubPath: string): ReadonlyMap<string, ReviewRecordDocument> {
+  const latest = new Map<string, ReviewRecordDocument>();
+  for (const record of readReviewRecords(hubPath)) {
+    const key = approvalKey(record.payload.skill_id, record.payload.approval_kind);
+    const previous = latest.get(key);
+    if (previous === undefined || previous.payload.revision < record.payload.revision) latest.set(key, record);
+  }
+  return latest;
+}
+
 function candidateEntries(hubDir: string, candidate: IntakeCandidateDocument): ReviewCandidate[] {
   const view = readReviewableCandidate(candidate, hubDir);
   if (view.kind === "SOURCE_ADOPTION" && verifyAdoptionPlan(candidate).payload.status !== "READY") fail("only READY adoption plans can be reviewed");
@@ -296,6 +386,9 @@ export function writeCandidateReview(input: {
   readonly expectedRevisions?: Readonly<Record<string, number>>;
   readonly actor?: string;
   readonly reason?: string;
+  /** Explicit plan-bound authorization for REMOVAL entries. Approving a
+   *  Contract B plan that deletes skills without it fails closed. */
+  readonly authorizeRemovals?: boolean;
   /** Test-only crash injection around the single batch rename. */
   readonly faultAfter?: "BEFORE_RENAME" | "AFTER_RENAME";
 }): ReviewWriteResult {
@@ -306,9 +399,17 @@ export function writeCandidateReview(input: {
   requireReadableJournal(hubDir);
   const lock = acquireHubLock(hubDir);
   try {
-    const currentState = readHubIntakeState(hubDir);
     const candidateView = readReviewableCandidate(input.candidate, hubDir);
-    if (candidateView.kind === "OWNED_DERIVATIVE" && candidateView.baseline_digest !== currentState.baselineDigest) fail("candidate baseline is stale");
+    if (candidateView.kind !== "SOURCE_UPDATE") {
+      // A1/D1 candidates are reviewed against the complete adopted Hub state.
+      // A Contract B plan may deliberately carry a new sources.yaml intent, so
+      // its own verifier binds the lock, tree and config digest instead.
+      const currentState = readHubIntakeState(hubDir);
+      if (candidateView.kind === "OWNED_DERIVATIVE" && candidateView.baseline_digest !== currentState.baselineDigest) fail("candidate baseline is stale");
+    }
+    if (input.decision === "APPROVED" && candidateView.kind === "SOURCE_UPDATE" && entries.some((entry) => entry.candidate.approval_kind === "REMOVAL") && input.authorizeRemovals !== true) {
+      fail("approving a plan that removes skills requires explicit removal authorization");
+    }
     const latest = latestReviews(hubDir);
     const expected = new Map<string, number>();
     if (input.expectedRevisions !== undefined) {
@@ -332,7 +433,7 @@ export function writeCandidateReview(input: {
       actor,
       candidate_digest: entries[0]?.candidate_digest,
       decision: input.decision,
-      entries: entries.map((entry) => ({ skill_id: entry.candidate.skill_id, version_hash: entry.candidate.version_hash, expected_revision: expected.get(entry.candidate.skill_id) })),
+      entries: entries.map((entry) => ({ approval_kind: entry.candidate.approval_kind, skill_id: entry.candidate.skill_id, version_hash: entry.candidate.version_hash, expected_revision: expected.get(entry.candidate.skill_id) })),
       reason,
     }));
     // A client may retry after losing the response to the atomic rename. The
@@ -355,6 +456,7 @@ export function writeCandidateReview(input: {
     const decisions: ReviewBatchDecision[] = entries.map((entry) => {
       const previous = latest.get(entry.candidate.skill_id);
       return {
+        approval_kind: entry.candidate.approval_kind,
         decision: input.decision,
         previous_review_digest: previous?.digest ?? null,
         expected_revision: expected.get(entry.candidate.skill_id) as number,
@@ -387,13 +489,15 @@ export function writeCandidateReview(input: {
   }
 }
 
-/** Require every exact candidate in a plan to have the matching approval. */
+/** Require every exact candidate entry to have the matching approval for its
+ *  own approval kind. Older approvals for other versions of skills that are
+ *  not in this plan are untouched. */
 export function requireCandidateApproval(hubPath: string, candidate: IntakeCandidateDocument): void {
-  const latest = latestReviews(hubPath);
+  const latest = latestApprovals(hubPath);
   for (const entry of candidateEntries(resolve(hubPath), candidate)) {
-    const review = latest.get(entry.candidate.skill_id);
+    const review = latest.get(approvalKey(entry.candidate.skill_id, entry.candidate.approval_kind));
     if (review === undefined || review.payload.decision !== "APPROVED" || review.payload.candidate_digest !== entry.candidate_digest || review.payload.version_hash !== entry.candidate.version_hash) {
-      fail(`candidate ${entry.candidate.skill_id}@${entry.candidate.version_hash} is not approved for ${entry.candidate_digest}`);
+      fail(`candidate ${entry.candidate.skill_id}@${entry.candidate.version_hash} (${entry.candidate.approval_kind}) is not approved for ${entry.candidate_digest}`);
     }
   }
 }

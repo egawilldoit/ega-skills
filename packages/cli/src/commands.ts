@@ -85,6 +85,8 @@ import {
   writeCandidateReview,
   verifyDerivationPatch,
   verifyAdoptionPlan,
+  verifyUpdatePlan,
+  requireCandidateApproval,
   writeOwnedDerivativeCandidate,
   type AdoptionPlanDocument,
   type IntakeCandidateDocument,
@@ -96,7 +98,6 @@ import {
   type InvocationReleaseDiff,
   type ProjectLockV1,
   type RefreshLockDiff,
-  type UpdatePlanDocument,
   type RemoteLockPlan,
   type ReviewDecision,
 } from "@ega-skills/project";
@@ -269,10 +270,14 @@ export async function runHubCheck(options: HubCheckCommandOptions) {
  * plan and never re-resolved from the moving source ref. */
 export async function runHubUpdate(options: HubUpdateCommandOptions) {
   const { config, hubDir, lock } = readHubContracts(options.hub ?? ".");
-  const plan = JSON.parse(readFileSync(resolve(options.plan), "utf8")) as UpdatePlanDocument;
+  const plan = verifyUpdatePlan(JSON.parse(readFileSync(resolve(options.plan), "utf8")));
   const source = config.sources[plan.payload?.source_id];
   const adopted = lock.sources[plan.payload?.source_id];
   if (!source || !adopted) throw new Error(`Unknown adopted Hub source in plan: ${plan.payload?.source_id ?? ""}`);
+  // Contract B apply is a reviewed operation: the exact plan digest, every
+  // added/changed version and every authorized removal must already be in the
+  // append-only review store. There is deliberately no bypass flag.
+  requireCandidateApproval(hubDir, plan);
   return await applyUpdatePlan({
     hubDir,
     plan,
@@ -655,6 +660,8 @@ export interface HubIntakeReviewCommandOptions {
   readonly expectedRevisions?: Readonly<Record<string, number>>;
   readonly actor?: string;
   readonly reason?: string;
+  /** Explicit plan-bound authorization for Contract B skill removals. */
+  readonly authorizeRemovals?: boolean;
   readonly hub?: string;
 }
 
@@ -714,7 +721,7 @@ function readStagedAdoptionCandidate(candidate: string, hubDir: string): IntakeC
   return resolveCandidateDocument(candidate, hubDir);
 }
 
-/** Append a decision bound to the exact staged A1 candidate versions. */
+/** Append a decision bound to the exact staged candidate versions. */
 export function runHubIntakeReview(options: HubIntakeReviewCommandOptions) {
   const hubDir = resolve(options.hub ?? ".");
   const candidate = readStagedAdoptionCandidate(options.candidate, hubDir);
@@ -726,6 +733,7 @@ export function runHubIntakeReview(options: HubIntakeReviewCommandOptions) {
     hubDir,
     ...(options.actor === undefined ? {} : { actor: options.actor }),
     ...(options.reason === undefined ? {} : { reason: options.reason }),
+    ...(options.authorizeRemovals === true ? { authorizeRemovals: true } : {}),
   });
 }
 
