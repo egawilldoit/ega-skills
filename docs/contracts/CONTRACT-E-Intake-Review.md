@@ -108,10 +108,11 @@ For a source update the reviewable entries are exactly:
 Raw-only changed entries (`old_version === new_version`) report tree movement
 but do not approve bytes; they produce no per-skill entry. A material plan may
 therefore have zero per-skill entries — for example a `provenance_changes`-only
-or snapshot-only update. Such a plan is reviewable, and the plan-scoped record
-is its approval. A commit-only/discovery-only plan (no selected-tree change,
-no snapshot change, no change lists) is not material and fails `E_PLAN_NOOP` at
-review and apply.
+or snapshot-only update, or a selected raw-tree change whose canonical version
+is unchanged after normalization. Such a plan is reviewable, and the
+plan-scoped record is its approval. A commit-only/discovery-only plan (no
+selected-tree change, no snapshot change, no change lists or raw-only
+declaration) is not material and fails `E_PLAN_NOOP` at review and apply.
 
 `requireCandidateApproval` for a source update requires the plan-scoped record
 to be `APPROVED` for the exact plan digest (with removal authorization when it

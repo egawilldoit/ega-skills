@@ -323,6 +323,11 @@ export function verifyUpdatePlanCandidate(value: unknown, hubPath: string): Veri
   }
   const treeChanged = payload.new_selected_tree_digest !== record.selected_skill_tree_digest;
   const snapshotChanged = payload.new_vendored_snapshot_digest !== record.vendored_snapshot_digest;
+  // A raw-only declaration (old_version === new_version) is material: #208
+  // treats selected raw-tree content as a publishable change even when the
+  // prepared canonical version is unchanged (whitespace/line-ending
+  // normalization). It produces no VERSION entry; the plan record approves it.
+  const rawOnlyDeclared = payload.changed_skills.some((entry) => entry.old_version === entry.new_version);
   const provenanceMaterial = payload.provenance_changes.length > 0 || snapshotChanged;
   const changeCount = payload.added_skills.length + payload.changed_skills.length + payload.removed_skills.length + payload.provenance_changes.length;
   if (!treeChanged && !snapshotChanged && changeCount === 0) {
@@ -357,10 +362,11 @@ export function verifyUpdatePlanCandidate(value: unknown, hubPath: string): Veri
   }
   for (const entry of payload.removed_skills) claim(entry.skill_ref, entry.version_hash, "REMOVAL");
   // Zero-entry plans are legitimate only when provenance/snapshot material
-  // moved (for example a LICENSE-only update); the plan-scoped review record
-  // is then the approval. Anything else is not reviewable.
-  if (entries.length === 0 && !provenanceMaterial) {
-    throw new HubError("E_PLAN_NOOP", "plan has no canonical skill change and no material provenance change");
+  // moved (for example a LICENSE-only update) or a raw-only declaration
+  // reports selected raw-tree movement; the plan-scoped review record is then
+  // the approval. Anything else is not reviewable.
+  if (entries.length === 0 && !provenanceMaterial && !rawOnlyDeclared) {
+    throw new HubError("E_PLAN_NOOP", "plan has no canonical skill change, material provenance change or raw-only declaration");
   }
   entries.sort((left, right) => left.skill_id.localeCompare(right.skill_id));
   return {

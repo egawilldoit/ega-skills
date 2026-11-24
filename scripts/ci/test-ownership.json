@@ -87,6 +87,7 @@
     "tests/project/config.test.mjs",
     "tests/project/context-store.test.mjs",
     "tests/project/contract-b-apply-binding.test.mjs",
+    "tests/project/contract-b-raw-only.test.mjs",
     "tests/project/contract-b-review.test.mjs",
     "tests/project/discovery.test.mjs",
     "tests/project/hub-adoption.test.mjs",
