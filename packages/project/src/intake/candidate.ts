@@ -316,19 +316,18 @@ export function verifyUpdatePlanCandidate(value: unknown, hubPath: string): Veri
   if (payload.expected_old.resolved_commit !== record.resolved_commit || payload.expected_old.selected_skill_tree_digest !== record.selected_skill_tree_digest) {
     throw new HubError("E_PLAN_STALE", "plan expected_old no longer matches adopted state");
   }
-  // Mirror apply: the plan binds the adopted configuration or the current
-  // sources.yaml intent for the same source. Anything else is a foreign plan.
-  const currentConfigDigest = sourceConfigDigest(configured);
-  if (payload.source_config_digest !== record.source_config_digest && payload.source_config_digest !== currentConfigDigest) {
-    throw new HubError("E_LOCK_MISMATCH", "plan source_config_digest does not match adopted configuration or current source intent");
+  // B4: review binds the exact current sources.yaml intent that apply will use.
+  // A plan built for a different configuration is foreign, never stale.
+  if (payload.source_config_digest !== sourceConfigDigest(configured)) {
+    throw new HubError("E_LOCK_MISMATCH", "plan source_config_digest does not match the current source intent");
   }
+  const treeChanged = payload.new_selected_tree_digest !== record.selected_skill_tree_digest;
+  const snapshotChanged = payload.new_vendored_snapshot_digest !== record.vendored_snapshot_digest;
+  const provenanceMaterial = payload.provenance_changes.length > 0 || snapshotChanged;
   const changeCount = payload.added_skills.length + payload.changed_skills.length + payload.removed_skills.length + payload.provenance_changes.length;
-  if (
-    payload.target_commit === payload.expected_old.resolved_commit &&
-    payload.new_selected_tree_digest === payload.expected_old.selected_skill_tree_digest &&
-    changeCount === 0
-  ) {
-    throw new HubError("E_PLAN_NOOP", "plan target equals adopted state with zero changes");
+  if (!treeChanged && !snapshotChanged && changeCount === 0) {
+    // Commit-only / discovery-only: nothing material changed anywhere.
+    throw new HubError("E_PLAN_NOOP", "plan targets the adopted material with zero changes");
   }
   const entries: { skill_id: string; version_hash: string; approval_kind: IntakeApprovalKind }[] = [];
   const seen = new Set<string>();
@@ -349,9 +348,20 @@ export function verifyUpdatePlanCandidate(value: unknown, hubPath: string): Veri
     entries.push({ approval_kind: approvalKind, skill_id: ref, version_hash: versionHash });
   };
   for (const entry of payload.added_skills) claim(entry.skill_ref, entry.version_hash, "VERSION");
-  for (const entry of payload.changed_skills) claim(entry.skill_ref, entry.new_version, "VERSION");
+  for (const entry of payload.changed_skills) {
+    // A raw-only change reports tree movement but does not approve new bytes.
+    // Only a canonical version change needs an exact VERSION decision.
+    if (entry.canonical_changed === true || entry.old_version !== entry.new_version) {
+      claim(entry.skill_ref, entry.new_version, "VERSION");
+    }
+  }
   for (const entry of payload.removed_skills) claim(entry.skill_ref, entry.version_hash, "REMOVAL");
-  if (entries.length === 0) fail("update plan has no reviewable skill changes");
+  // Zero-entry plans are legitimate only when provenance/snapshot material
+  // moved (for example a LICENSE-only update); the plan-scoped review record
+  // is then the approval. Anything else is not reviewable.
+  if (entries.length === 0 && !provenanceMaterial) {
+    throw new HubError("E_PLAN_NOOP", "plan has no canonical skill change and no material provenance change");
+  }
   entries.sort((left, right) => left.skill_id.localeCompare(right.skill_id));
   return {
     // The lock bytes are the exact adopted identity this plan was verified

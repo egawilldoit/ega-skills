@@ -373,8 +373,9 @@ test("canonical update lifecycle applies the immutable B plan after the tracked 
   writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
 
   // `hub update` is a reviewed Contract B operation; the exact plan must be
-  // approved for its changed skill before apply.
-  writeCandidateReview({ candidate: plan, decision: "APPROVED", expectedRevisions: { "plan/alpha": 0, "plan/beta": 0 }, hubDir: hub.hubDir });
+  // approved for its canonical changed skill before apply. Alpha's raw-only
+  // entry reports tree movement but is not a byte approval.
+  writeCandidateReview({ candidate: plan, decision: "APPROVED", expectedRevisions: { "plan/beta": 0 }, hubDir: hub.hubDir });
 
   const applied = await runHubUpdate({ hub: hub.hubDir, plan: planPath });
   assert.equal(applied.record.resolved_commit, shaB);

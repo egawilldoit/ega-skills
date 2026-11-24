@@ -274,14 +274,13 @@ export async function runHubUpdate(options: HubUpdateCommandOptions) {
   const source = config.sources[plan.payload?.source_id];
   const adopted = lock.sources[plan.payload?.source_id];
   if (!source || !adopted) throw new Error(`Unknown adopted Hub source in plan: ${plan.payload?.source_id ?? ""}`);
-  // Contract B apply is a reviewed operation: the exact plan digest, every
-  // added/changed version and every authorized removal must already be in the
-  // append-only review store. There is deliberately no bypass flag.
-  requireCandidateApproval(hubDir, plan);
   return await applyUpdatePlan({
     hubDir,
     plan,
     sourceConfig: source,
+    // The reviewed production gate runs inside applyUpdatePlan, after crash
+    // recovery and before staging, so a pending journal is repaired first.
+    approvalCheck: () => requireCandidateApproval(hubDir, plan),
     prepareStage: (stage) => {
       const fetched = mkdtempSync(join(tmpdir(), "ega-cli-hub-fetch-"));
       try {
