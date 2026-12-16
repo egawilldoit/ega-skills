@@ -1,9 +1,9 @@
 {
-  "digest": "sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c",
+  "digest": "sha256:b8b59af74475fe67cb8f3a874d4cac4c50eb1180033ff342fbd7ac08b4691767",
   "object_type": "ega.hub-release",
   "payload": {
     "adopted_sources": [],
-    "alias_map_digest": "sha256:449c3111ba252a9bd57e92a85b3b05caf27069e80684139831628b0ddec5492b",
+    "alias_map_digest": "sha256:f547760fdbbb6923844d0a32966c948c4b4f5283a96f29ed35bb5079e3476ac1",
     "build": {
       "expected_catalog_match": true,
       "fresh_registry": true,
@@ -21,9 +21,11 @@
       "update_contract": "B1"
     },
     "hub_id": "personal",
-    "search_index_input_digest": "sha256:1633902c6cbba5e7770dbed172df754a25078bb76efe1f23474edc87f1a47655",
-    "skill_versions": {},
-    "token_artifact_digest": "sha256:8afd01740ab69b8be20e9e086b0a5808c638d124d8c31b34a3c05bd5bd6d3287",
+    "search_index_input_digest": "sha256:99331642c7df223b8200f94a1e0554a61fc565d7438abbb196c667bca592ad7d",
+    "skill_versions": {
+      "egawilldoit/t3-connect-environment-audit": "sha256:19a2008530cdb1b164f40341b9e490c643fde9f45c5fe2d871bcd794a5404426"
+    },
+    "token_artifact_digest": "sha256:1c0705989da01cb9ae21c7393d7b57f09fb7e6059d9fb4550631c75f0eb45d61",
     "invocation_policy_digest": "sha256:8f84a13431dc108817bb32d654173cd4f3793051fd760d4da97fc4499b2eb80b",
     "invocation_profile": "ega-invocation-policy-v1"
   },

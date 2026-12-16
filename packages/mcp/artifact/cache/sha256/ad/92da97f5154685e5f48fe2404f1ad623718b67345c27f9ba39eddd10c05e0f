@@ -1,0 +1,10 @@
+schema_version: 1
+domains: [software-operations]
+platforms: [t3-code]
+aliases: [t3-connect-audit]
+triggers:
+  - Identify duplicate or offline T3 Connect environments before cleanup.
+  - Find a T3 Connect environment ID and linked date.
+anti_triggers:
+  - Install or start a VM or coding agent.
+  - Unlink a registration without approval.

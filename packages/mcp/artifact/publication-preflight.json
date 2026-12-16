@@ -1,12 +1,23 @@
 {
-  "digest": "sha256:0b6e3674ae3bd513d7bb42c495466dada7a324b85d577b429a5d9065ff8841d8",
+  "digest": "sha256:246b459066c3e2c85fa8209311fa1b522e6db522dfea2207f1d3b8b4ca800ab5",
   "object_type": "ega.publication-preflight",
   "payload": {
-    "approval_set_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "approval_set_digest": "sha256:65f735363e3c3c082f782dc39d159b32c27cf5a9bf788901cf7ab3abfcbe39d2",
     "blockers": [],
     "hub_id": "personal",
-    "reviews": [],
-    "skill_versions": {},
+    "reviews": [
+      {
+        "candidate_digest": "sha256:2d3f22884aed394f3fb2c6fccecda703353e173b7d27bc4f1fe9e28651e55506",
+        "decision": "APPROVED",
+        "revision": 1,
+        "review_digest": "sha256:1469fd34e3c80e0b94c80de1af4689d3a730ca5795c6559afe2dc6c9c8e86049",
+        "skill_id": "egawilldoit/t3-connect-environment-audit",
+        "version_hash": "sha256:19a2008530cdb1b164f40341b9e490c643fde9f45c5fe2d871bcd794a5404426"
+      }
+    ],
+    "skill_versions": {
+      "egawilldoit/t3-connect-environment-audit": "sha256:19a2008530cdb1b164f40341b9e490c643fde9f45c5fe2d871bcd794a5404426"
+    },
     "status": "READY"
   },
   "schema_version": 2

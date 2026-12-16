@@ -1,0 +1,4 @@
+interface:
+  display_name: "T3 Connect Environment Audit"
+  short_description: "Identify stale or duplicate T3 Connect links"
+  default_prompt: "Use $t3-connect-environment-audit to identify which T3 Connect registration is safe to keep before considering cleanup."

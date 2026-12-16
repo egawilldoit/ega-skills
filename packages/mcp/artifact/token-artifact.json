@@ -1,4 +1,11 @@
 {
   "estimator": "ega-o200k-v1",
-  "counts": []
+  "counts": [
+    {
+      "skill_id": "egawilldoit/t3-connect-environment-audit",
+      "version_hash": "sha256:19a2008530cdb1b164f40341b9e490c643fde9f45c5fe2d871bcd794a5404426",
+      "level": "L2",
+      "tokens": 520
+    }
+  ]
 }

@@ -1,3 +1,24 @@
 {
-  "rows": []
+  "rows": [
+    {
+      "skill_id": "egawilldoit/t3-connect-environment-audit",
+      "version_hash": "sha256:19a2008530cdb1b164f40341b9e490c643fde9f45c5fe2d871bcd794a5404426",
+      "name": "t3-connect-environment-audit",
+      "description": "Use when T3 Connect shows duplicate or offline environments, or when you need an environment ID and linked date before removal.",
+      "domains": [
+        "software-operations"
+      ],
+      "platforms": [
+        "t3-code"
+      ],
+      "frameworks": [],
+      "triggers": [
+        "Find a T3 Connect environment ID and linked date.",
+        "Identify duplicate or offline T3 Connect environments before cleanup."
+      ],
+      "aliases": [
+        "t3-connect-audit"
+      ]
+    }
+  ]
 }
