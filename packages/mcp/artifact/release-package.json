@@ -1,5 +1,5 @@
 {
-  "hub_release_digest": "sha256:92dc7eec94a6dc4c5c61039fec929dd943398d1df618d1b7720a680e16a4fa3c",
-  "sqlite_artifact_digest": "sha256:e42b21b06704a86c4c242876d1a006504cb1089ccef8d0c82a13268801035d3a",
-  "snapshot_rows": 0
+  "hub_release_digest": "sha256:b8b59af74475fe67cb8f3a874d4cac4c50eb1180033ff342fbd7ac08b4691767",
+  "sqlite_artifact_digest": "sha256:8fff140a1965de600e040b00df5928e04f76a42a7e6e9aa0876ea261ea90ed78",
+  "snapshot_rows": 1
 }
